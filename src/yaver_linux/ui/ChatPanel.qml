@@ -196,6 +196,36 @@ Rectangle {
                 }
             }
         }
+        Rectangle {
+            objectName: "desktopEnginePermissionOfferCard"
+            visible: Boolean(backend.pendingDesktopEngineTask && backend.pendingDesktopEngineTask.length > 0)
+            Layout.fillWidth: true
+            implicitHeight: motorOfferCol.implicitHeight + 20
+            radius: theme.radiusControl
+            color: theme.surfaceAlt
+            border.color: theme.accent
+            ColumnLayout {
+                id: motorOfferCol
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 8
+                Text {
+                    Layout.fillWidth: true
+                    text: "Bu masaüstü görevi için \"Masaüstü kontrolü\" iznini açmak ister misin? Bu kalıcı bir KWin iznidir ve Ayarlar'dan istediğin zaman kapatabilirsin."
+                    textFormat: Text.PlainText
+                    color: theme.text
+                    font.pixelSize: 12
+                    wrapMode: Text.WordWrap
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    ActionButton { objectName: "enableDesktopEngineButton"; text: "Masaüstü kontrolünü aç ve çalıştır"; primary: true; onClicked: backend.enableDesktopEngineAndRetry() }
+                    ActionButton { objectName: "dismissDesktopEngineButton"; text: "Vazgeç"; quiet: true; onClicked: backend.dismissDesktopEngineOffer() }
+                    Item { Layout.fillWidth: true }
+                }
+            }
+        }
         RowLayout {
             visible: backend.network.busy
             UiBusy { objectName: "chatSearchProgress"; running: backend.network.busy; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }

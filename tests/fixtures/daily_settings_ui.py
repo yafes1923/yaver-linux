@@ -63,8 +63,12 @@ with tempfile.TemporaryDirectory() as temporary:
         assert item('memoryList').property('count')==1
         assert not item('emptyMemory').isVisible()
         window.setProperty('page',0);backend.setMode('Root')
-        backend.packages.worker.submit=lambda *args,**kwargs:True
+        submitted=[]
+        backend.packages.worker.submit=lambda *args,**kwargs:(submitted.append(args),True)[1]
         assert backend.sendMessage('Discord indir')
+        later(lambda: wait_package_prepare(submitted))
+    def wait_package_prepare(submitted):
+        if not submitted:later(lambda: wait_package_prepare(submitted));return
         rows=[
             {'name':'discord','old':'','new':'1.0','source':'extra','operation':'install','download':12,'installed_size':24},
             {'name':'discord-legacy','old':'0.9','new':'','source':'local','operation':'remove','download':0,'installed_size':20},

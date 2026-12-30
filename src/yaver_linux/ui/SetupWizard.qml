@@ -2032,6 +2032,33 @@ UiDialog {
                                         onClicked: if (wizard.appBackend && wizard.appBackend.agent) wizard.appBackend.agent.stopPortalInput()
                                     }
                                 }
+                                Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 4; Layout.bottomMargin: 4 }
+                                UiSwitch {
+                                    objectName: "wizardDesktopEngineSwitch"
+                                    text: "Masaüstü kontrolü"
+                                    checked: Boolean(wizard.appBackend && wizard.appBackend.desktopEnginePermissionEnabled)
+                                    onToggled: if (wizard.appBackend) wizard.appBackend.setDesktopEnginePermission(checked)
+                                }
+                                Text {
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap
+                                    color: theme.muted; font.pixelSize: 11; lineHeight: 1.4
+                                    text: "Bu kalıcı bir KWin iznidir (.desktop kaydı); kendiliğinden kurulmaz. Kapattığında kayıt silinir. Motor ilk kullanımda arka planda derlenir; uçbirim gerekmez."
+                                }
+                                Text {
+                                    objectName: "wizardDesktopEngineBuildText"
+                                    visible: Boolean(wizard.appBackend && wizard.appBackend.desktopEngineBuildMessage && wizard.appBackend.desktopEngineBuildMessage.length > 0)
+                                    Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: (wizard.appBackend && wizard.appBackend.desktopEngineBuildState === "ready") ? theme.success : theme.warning
+                                    font.pixelSize: 11
+                                    text: wizard.appBackend ? wizard.appBackend.desktopEngineBuildMessage : ""
+                                }
+                                ActionButton {
+                                    objectName: "wizardInstallCargoBtn"
+                                    visible: Boolean(wizard.appBackend && wizard.appBackend.desktopEngineBuildState === "cargo_missing")
+                                    text: "cargo kur"
+                                    compact: true
+                                    onClicked: if (wizard.appBackend) wizard.appBackend.suggestInstallCargo()
+                                }
                             }
                         }
 

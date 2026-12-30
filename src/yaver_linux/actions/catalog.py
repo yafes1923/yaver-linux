@@ -871,6 +871,15 @@ def recognize(text):
   if matched:
    cleaned=_clean_package_token(matched[1])
    return ('package.remove',{'package':cleaned})
+  # Typo tolerance for package verbs (e.g. "kruler kaldr"); destructive verbs limited to distance 1.
+  from ..typo import split_trailing_action_verb
+  _pkg_split=split_trailing_action_verb(lower,allowed=('kur','kaldır','sil'))
+  if _pkg_split:
+   _pkg_target,_pkg_verb=_pkg_split
+   if 1<=len(_pkg_target.split())<=3:
+    _pkg_clean=_clean_package_token(_pkg_target)
+    if _pkg_clean:
+     return ('package.install' if _pkg_verb=='kur' else 'package.remove',{'package':_pkg_clean})
  matched=re.fullmatch(r'(kullanıcı|sistem) servislerini listele',lower)
  if matched:return ('services.list',{'scope':'user' if matched[1]=='kullanıcı' else 'system'})
  matched=re.fullmatch(r'(kullanıcı|sistem) (\S+) servisini yeniden başlat',lower)

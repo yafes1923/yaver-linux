@@ -7,7 +7,17 @@ ID=re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}')
 DENIED={'sh','bash','dash','zsh','fish','env','sudo','su','pkexec','doas','python','python3','perl','ruby','node','xdg-open','gio','gtk-launch','kstart','kstart5','kstart6','busybox','rm','rmdir','dd','mount','umount','mkfs','fdisk','parted','wipefs','pacman','yay','paru','apt','apt-get','dnf','snap','systemctl','systemd-run','shutdown','poweroff','reboot','snapper','btrfs','secret-tool','curl','wget'}
 
 def normalize_name(value):
- return ' '.join(unicodedata.normalize('NFKC',value).translate(str.maketrans({'I':'ı','İ':'i'})).casefold().replace('ı','i').split())
+ from ..typo import fold_tr
+ return fold_tr(value)
+
+_LIST_APPS_PHRASES={normalize_name(p) for p in ('hangi uygulamalar kurulu','kurulu uygulamaları listele','kurulu uygulamaları göster','uygulamaları listele','yüklü uygulamalar neler','yüklü uygulamaları göster','yüklü uygulamaları listele')}
+_WINDOWS_PHRASES={normalize_name(p) for p in ('çalışan uygulamaları göster','açık uygulamaları göster','açık pencereleri göster','hangi uygulamalar açık','hangi uygulamalar çalışıyor','hangi pencereler açık')}
+_FOCUS_GENERIC_PHRASES={normalize_name(p) for p in ('şu pencereyi öne getir','bu pencereyi öne getir','o pencereyi öne getir','pencereyi öne getir')}
+_FOCUS_EMPTY_TARGETS={normalize_name(p) for p in ('şu','bu','o','pencere','pencereyi')}
+_PRONOUN_TARGETS={normalize_name(p) for p in ('bunu','şunu','onu','hepsini')}
+_COMPOUND_BLOCK_RE=re.compile(r'\b(?:'+ '|'.join(re.escape(normalize_name(w)).replace(r'\ ',r'\s+') for w in ('kur ve','aç ve','başlat ve','tamamlanınca haber ver','ardından aç')) +r')\b')
+_NON_APP_OBJECT_RE=re.compile(r'\b(?:'+ '|'.join(re.escape(normalize_name(w)) for w in ('klasörünü','klasörü','dosyasını','dosyayı','konumunu','konumu','indirilenleri','indirilenler','ibresini','kartı','kartını','ayarı','ayarını','seçeneğini','özelliğini','modunu','bildirimleri','paylaşımını')) +r')\b')
+_SYSTEM_POWER_RE=re.compile(r'(?:^|\b)(?:bilgisayari|sistemi|pc yi|pcyi|cihazi)\s+(?:yeniden\s+baslat|kapat|uykuya\s+al|hazir\s+beklet|kilitle|oturumu\s+kapat)\b|^(?:yeniden\s+baslat|oturumu\s+kapat)$')
 
 def application_intent(text):
  value=text.strip().strip('.!? ,').replace('’',"'")
@@ -17,9 +27,10 @@ def application_intent(text):
  value=re.sub(r'^(?:(?:şimdi|hemen|artık|tekrar|yeniden|sonra|o zaman|tamam|peki|hadi)\s+)+','',value,flags=re.I)
  if re.match(r'(?:onu|bunu|şunu|onları|bunları|şunları|hepsini|ikisini|diğerini|geri)\s',value,re.I):return None
  norm_val=normalize_name(value)
- if norm_val in ('hangi uygulamalar kurulu','kurulu uygulamalari listele','kurulu uygulamalari göster','uygulamalari listele','yüklü uygulamalar neler','yüklü uygulamalari göster','yüklü uygulamalari listele'):return ('desktop.list',{})
- if norm_val in ('çalişan uygulamalari göster','açik uygulamalari göster','açik pencereleri göster','hangi uygulamalar açik','hangi uygulamalar çalişiyor','hangi pencereler açik'):return ('desktop.windows',{})
- if norm_val in ('şu pencereyi öne getir','bu pencereyi öne getir','o pencereyi öne getir','pencereyi öne getir'):return ('desktop.focus',{'app':''})
+ if _SYSTEM_POWER_RE.search(norm_val):return None
+ if norm_val in _LIST_APPS_PHRASES:return ('desktop.list',{})
+ if norm_val in _WINDOWS_PHRASES:return ('desktop.windows',{})
+ if norm_val in _FOCUS_GENERIC_PHRASES:return ('desktop.focus',{'app':''})
  # Multi-sentence or multi-clause requests belong to the semantic agent, not a single-app fast-path.
  if any(ch in value for ch in (';','\n','?','!')) or '. ' in value or ', ' in value:return None
  focus_match=re.fullmatch(r"(.+?)\s+(?:penceresini\s+öne\s+getir|penceresine\s+odaklan|öne\s+getir|odaklan)(?:\s+lütfen)?",value,re.I)
@@ -29,41 +40,41 @@ def application_intent(text):
    if len(target.split())>5:return None
    target=normalize_name(target)
   target=re.sub(r"['’](?:i|ı|u|ü|yi|yı|yu|yü|ni|nı|nu|nü|e|a|ye|ya)$",'',target)
-  if target in ('şu','bu','o','pencere','pencereyi'):target=''
+  if target in _FOCUS_EMPTY_TARGETS:target=''
   return ('desktop.focus',{'app':target})
- if re.search(r'\b(?:kur\s+ve|aç\s+ve|başlat\s+ve|tamamlanınca\s+haber\s+ver|ardından\s+aç)\b',norm_val):return None
- if re.search(r'\b(?:klasörünü|klasörü|dosyasini|dosyayi|konumunu|konumu|indirilenleri|indirilenler|ibresini|karti|kartini|ayari|ayarini|seçeneğini|özelliğini|modunu|bildirimleri|paylaşimini)\b',norm_val):return None
+ if _COMPOUND_BLOCK_RE.search(norm_val):return None
+ if _NON_APP_OBJECT_RE.search(norm_val):return None
  match=re.fullmatch(r"(.+?)\s+(aç|başlat|çalıştır|kapat|açabilir misin|açar mısın|başlatır mısın|çalıştırır mısın|kapatır mısın)(?:\s+lütfen)?",value,re.I)
- if not match:return None
- if re.match(r'^\d+[.)]\s',match[1]):return ('unsupported',{})
+ if match:
+  raw_target,raw_verb=match[1],match[2]
+ else:
+  from ..typo import split_trailing_action_verb
+  split=split_trailing_action_verb(value,allowed=('aç','başlat','çalıştır','kapat'))
+  if not split:return None
+  raw_target,raw_verb=split
+ if re.match(r'^\d+[.)]\s',raw_target):return ('unsupported',{})
  # The object is a file, folder or location ("resimlerin dosya yolunu aç"), never an installed-app name.
  from ..path_intent import names_path_object
- if names_path_object(match[1]):return None
+ if names_path_object(raw_target):return None
  # "X'i Y'de aç" opens a resource X *in* app Y (a site, page, file): a locative app/window word
  # ("Brave'de", "okular'da", "tarayıcımda") means this is not a single installed-app name.
- obj=match[1].casefold()
+ obj=raw_target.casefold()
  if (re.search(r"\w['’](?:n?de|n?da|te|ta)\b",obj)
      or re.search(r"\b(?:tarayıcı(?:m)?da|tarayıcımda|pencere(?:m)?de|penceremde|sekmede|yeni\s+sekmede)\b",obj)):
   return None
- target=re.sub(r'\s+(?:uygulamasını|programını|tarayıcısını)$','',match[1],flags=re.I).strip()
+ target=re.sub(r'\s+(?:uygulamasını|uygulamasini|programını|programini|tarayıcısını|tarayicisini)$','',raw_target,flags=re.I).strip()
  if not (target.endswith('.desktop') and ID.fullmatch(target)):
   if len(target.split())>5 or not all(c.isalnum() or c in " ._-'" for c in target):return None
   target=normalize_name(target)
  target=re.sub(r"['’](?:i|ı|u|ü|yi|yı|yu|yü|ni|nı|nu|nü)$",'',target)
  # A pronoun or privilege modifier is not an installed application name.
  # Let the existing semantic decision ask for a concrete target instead.
- if target in ('bunu','şunu','onu','hepsini') or re.search(r'\b(?:root|sudo)\b',target):return None
- return ('desktop.close' if normalize_name(match[2]).startswith('kapat') else 'desktop.open',{'app':target})
+ if target in _PRONOUN_TARGETS or re.search(r'\b(?:root|sudo)\b',target):return None
+ return ('desktop.close' if normalize_name(raw_verb).startswith('kapat') else 'desktop.open',{'app':target})
 
 def query_forms(value):
- value=normalize_name(value).removesuffix('.desktop')
- forms={value}
- apos=re.fullmatch(r"(.+?)['’](?:i|ı|u|ü|yi|yı|yu|yü|ni|nı|nu|nü)",value)
- if apos:forms={apos[1]}
- else:
-  for suffix in ('yi','yı','yu','yü','ni','nı','nu','nü','i','ı','u','ü'):
-   if value.endswith(suffix) and len(value)>len(suffix)+1:forms.add(value[:-len(suffix)])
- return forms
+ from ..typo import name_forms
+ return name_forms(value)
 
 def exec_arguments(value,name,path,icon=''):
  # Restrictive standard subset: double quotes, fixed arguments, known field codes.
@@ -207,6 +218,7 @@ class DesktopRegistry:
   if 'WebBrowser' in categories:roles+=['browser','tarayıcı','tarayici','web tarayıcısı','web tarayicisi']
   if 'Calculator' in categories:roles+=['calculator','hesap makinesi','hesap makinasi','hesaplayıcı']
   if 'TextEditor' in categories:roles+=['text editor','metin düzenleyici','not defteri']
+  if 'Settings' in categories or identity.removesuffix('.desktop')=='systemsettings':roles+=['ayarlar','sistem ayarları','settings']
   aliases=roles+[name,entry.get('Name',''),entry.get('GenericName[tr]',''),entry.get('GenericName',''),entry.get('StartupWMClass',''),identity.removesuffix('.desktop')]
   if normalize_name(name) in ('whatsapp','whatsapp web'):aliases+=['whatsapp']
   result={'id':identity,'name':name,'desktop':str(path),'startupWmClass':entry.get('StartupWMClass',''),'aliases':aliases,'exec':entry.get('Exec',''),'launchable':False,'reason':''}
@@ -279,16 +291,36 @@ class DesktopRegistry:
   files+=[(p,self._file_stamp(p)) for p in {str(item.get('program') or '') for item in result} if p]
   self._discover_cache=(stamp,now,[dict(item) for item in result],files)
   return result
- def match(self,query):
-  rows=self.discover();normalized=normalize_name(query);forms=query_forms(query)
+ def _match_result(self,query):
+  from ..typo import match_candidates
+  rows=self.discover()
   by_id=[r for r in rows if r['id']==query]
-  exact=by_id or [r for r in rows if normalized in {normalize_name(a) for a in r['aliases'] if a} or normalized==normalize_name(r['id'])]
-  matches=exact or [r for r in rows if forms & {normalize_name(a) for a in r['aliases'] if a}]
-  suggested=False
-  if not matches:
-   candidates={normalize_name(r['name']):r for r in rows if not r['noDisplay']}
-   close=difflib.get_close_matches(normalized,list(candidates),n=5,cutoff=.72)
-   matches=[candidates[k] for k in close];suggested=bool(matches)
+  if by_id:
+   return by_id,False,'exact'
+  cands=[
+   (r['id'],r,[a for a in (r.get('aliases') or []) if a]+[r['name'],r['id'].removesuffix('.desktop')])
+   for r in rows if not r.get('noDisplay')
+  ]
+  # Visible entries: exact + suffix-stripped + leading whole-word prefix match first.
+  res=match_candidates(query,cands,max_suggestions=3,allow_fuzzy=False,allow_prefix=True)
+  if res.status!='none':
+   return [m.item for m in res.candidates],False,res.status
+  # Hidden/NoDisplay entries match ONLY exact raw folded name or id (never suffix-stripped, prefix, or fuzzy).
+  norm_q=normalize_name(query).removesuffix('.desktop')
+  exact_hidden=[
+   r for r in rows if r.get('noDisplay') and (
+    normalize_name(r['name'])==norm_q or normalize_name(r['id'].removesuffix('.desktop'))==norm_q
+   )
+  ]
+  if exact_hidden:
+   return exact_hidden[:3],False,'exact' if len(exact_hidden)==1 else 'ambiguous'
+  # Fuzzy match (including distinctive leading word typo like 'fierfox' -> 'Firefox ESR') on visible entries ONLY.
+  fuzzy=match_candidates(query,cands,max_suggestions=3,allow_fuzzy=True,auto_apply_fuzzy=True,allow_prefix=True)
+  if fuzzy.status=='none':
+   return [],False,'none'
+  return [m.item for m in fuzzy.candidates],bool(fuzzy.corrected),fuzzy.status
+ def match(self,query):
+  matches,suggested,_status=self._match_result(query)
   return matches,suggested
  def _default_web_browser(self):
   """Read-only lookup of the user's configured default web browser .desktop ID."""
@@ -315,7 +347,7 @@ class DesktopRegistry:
    except (OSError,subprocess.SubprocessError):pass
   return ''
  def resolution(self,query):
-  matches,suggested=self.match(query)
+  matches,suggested,status=self._match_result(query)
   if len(matches)>1 and not suggested and (query_forms(query) & {'browser','tarayici','web tarayicisi'}):
    default_id=self._default_web_browser()
    if default_id:
@@ -331,11 +363,22 @@ class DesktopRegistry:
    exact_name=[r for r in matches if r['launchable'] and (normalize_name(r['name'])==norm_q or Path(r['program']).stem.casefold()==norm_q)]
    if len(exact_name)==1:
     return {'target':json.dumps(exact_name[0],sort_keys=True),'name':exact_name[0]['name']}
-  if len(matches)==1 and not suggested:
+  if len(matches)==1 and (not suggested or status=='single'):
    value=matches[0]
    if not value['launchable']:raise PolicyError(value['name']+': '+value['reason'])
-   return {'target':json.dumps(value,sort_keys=True),'name':value['name']}
-  if matches:return {'choices':[{'id':r['id'],'label':r['name']+' · '+r['id'],'reason':r['reason']} for r in matches[:20]],'suggested':suggested}
+   payload={'target':json.dumps(value,sort_keys=True),'name':value['name']}
+   if suggested:
+    payload['corrected']=True
+    payload['assumed_note']=f"{value['name']} olarak anladım"
+   return payload
+  if matches:
+   top=matches[:3]
+   names=', '.join(r['name'] for r in top)
+   return {
+    'choices':[{'id':r['id'],'label':r['name']+' · '+r['id'],'reason':r['reason']} for r in top],
+    'suggested':suggested,
+    'prompt':f'Hangisini demek istedin: {names}?',
+   }
   if normalize_name(query) in ('whatsapp','whatsapp web'):raise PolicyError('Kurulu WhatsApp web uygulaması bulunamadı. İstersen https://web.whatsapp.com adresini tarayıcıda açmayı isteyebilirsin.')
   raise PolicyError('Bu adla kurulu uygulama bulamadım. Uygulamanın tam adını veya kimliğini belirt.')
  def resolve(self,app):

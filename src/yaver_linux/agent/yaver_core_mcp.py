@@ -468,6 +468,7 @@ class YaverCoreMcpServer:
             self._allow_screen_tools = bool(allow_screen_tools)
             self._allow_approved_low_medium = bool(allow_approved_low_medium)
             self._turn_injection_tainted = False
+            self._desktop_task_requested_turn_id = ""
             self._provider_name = str(provider_name or "mcp_core")[:64]
             self._user_query = str(user_query or "")[:4000]
             self._turn_records.clear()
@@ -821,8 +822,12 @@ class YaverCoreMcpServer:
         sub_allow_mut = bool(sub_scope.get("allow_mutations", False)) if sub_scope else True
         from .policy import PERSONAL_MEMORY_CAPABILITIES
         safe_advice_extra = PERSONAL_MEMORY_CAPABILITIES | frozenset({"automation.create_task", "automation.control_task"})
+        from .desktop_engine import LEGACY_INPUT_CAPABILITIES, desktop_engine_ready
+        engine_ready = mode is Mode.ROOT and sub_scope is None and include_schemas and desktop_engine_ready(self._agent)
         for spec in specs:
             if spec.internal:
+                continue
+            if engine_ready and spec.name in LEGACY_INPUT_CAPABILITIES:
                 continue
             if sub_scope is not None:
                 if spec.name == "agent.delegate_subtasks":
@@ -858,6 +863,17 @@ class YaverCoreMcpServer:
 
         if not include_schemas or sub_scope is not None:
             return tools, lookup
+        if mode is Mode.ROOT:
+            from .desktop_engine import DESKTOP_RUN_TASK_CAPABILITY, DESKTOP_RUN_TASK_DESCRIPTION_TR
+            flat_dt = _sanitize_tool_ident(DESKTOP_RUN_TASK_CAPABILITY.replace(".", "_"))
+            lookup[flat_dt] = DESKTOP_RUN_TASK_CAPABILITY
+            lookup[DESKTOP_RUN_TASK_CAPABILITY] = DESKTOP_RUN_TASK_CAPABILITY
+            tools.append({
+                "name": flat_dt,
+                "description": DESKTOP_RUN_TASK_DESCRIPTION_TR,
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"destructiveHint": True},
+            })
         # Deferred discovery keeps the advertised catalog small.
         tools.append({
             "name": "yaver_discover_tools",
@@ -954,6 +970,8 @@ class YaverCoreMcpServer:
 
     def is_read_only_tool(self, tool_name: str, args: dict[str, Any] | None = None) -> bool:
         """Return True ONLY when `tool_name` maps to a registered read-only capability."""
+        if tool_name in ("desktop_run_task", "desktop.run_task"):
+            return False
         if tool_name == "yaver_discover_tools":
             return True
         if tool_name == "yaver_call_deferred_tool":
@@ -992,6 +1010,39 @@ class YaverCoreMcpServer:
         agent_label = str(sub_scope.get("agent_label") or "") if sub_scope else ""
         if sub_scope and sub_scope.get("tools_until") is not None and time.monotonic() >= sub_scope["tools_until"]:
             return {"isError": True, "content": [{"type": "text", "text": str(sub_scope.get("tools_closed_tr") or "")}]}
+        if tool_name in ("desktop_run_task", "desktop.run_task"):
+            from .desktop_engine import DESKTOP_RUN_TASK_CAPABILITY
+            if sub_scope is not None:
+                return {"isError": True, "content": [{"type": "text", "text": "Alt ajan masaüstü görevi başlatamaz."}]}
+            with self._lock:
+                if not self._turn_active or (turn_token is not None and turn_token != self._turn_token):
+                    return {"isError": True, "content": [{"type": "text", "text": "Yetkili aktif sohbet turu bulunmuyor."}]}
+                mode = self._mode
+                scope = str(self._scope or "")
+                cid = self._conversation_id
+                tid = self._turn_id
+                user_query = str(getattr(self, "_user_query", "") or "").strip()
+                already = bool(tid and getattr(self, "_desktop_task_requested_turn_id", "") == tid)
+                if not already and mode is Mode.ROOT and scope not in ("automation", "scheduled", "cron", "background", "timer") and user_query and not raw_args:
+                    self._desktop_task_requested_turn_id = tid or "__active__"
+            if mode is not Mode.ROOT:
+                return {"isError": True, "content": [{"type": "text", "text": "Öneri modunda masaüstü görevi başlatılamaz."}]}
+            if raw_args:
+                return {"isError": True, "content": [{"type": "text", "text": "desktop.run_task metin argümanı almaz; yalnız kullanıcının bu turdaki ham metni kullanılır."}]}
+            if scope in ("automation", "scheduled", "cron", "background", "timer") or not user_query:
+                return {"isError": True, "content": [{"type": "text", "text": "Bu araç yalnız kullanıcının doğrudan yazdığı veya söylediği bir turda kullanılabilir."}]}
+            if already:
+                return {"isError": False, "content": [{"type": "text", "text": "Masaüstü görevi bu tur için zaten işaretlendi; yanıt bitince başlayacak."}]}
+            req_cb = getattr(self._agent, "on_desktop_task_requested", None)
+            if callable(req_cb):
+                try:
+                    req_cb(conversation_id=cid, turn_id=tid, user_query=user_query)
+                except Exception:
+                    pass
+            return {
+                "isError": False,
+                "content": [{"type": "text", "text": "Masaüstü görevi bu yanıt bitince başlayacak."}],
+            }
         if tool_name == "yaver_discover_tools":
             if sub_scope is not None:
                 return {"isError": True, "content": [{"type": "text", "text": "Alt ajan kapsam dışı araç keşfi yapamaz."}]}

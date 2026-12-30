@@ -398,6 +398,8 @@ class ActionService(QObject):
  finished=Signal(str)
  diagnostic=Signal(str)
  reminderTriggered=Signal(str,str)
+ notFoundForModel=Signal(str,str)
+ packageSuggestionAccepted=Signal(str,str)
  def __init__(self,directory,parent=None,worker=None,registry=None,launcher=None,presence=None):
   super().__init__(parent)
   self.worker=worker or JsonWorker('yaver_linux.actions.worker',self,limit=100_000,idle_ms=60_000)
@@ -405,6 +407,8 @@ class ActionService(QObject):
   self.deadline=QTimer(self);self.deadline.setSingleShot(True)
   self.deadline.timeout.connect(lambda:(self.worker.cancel(),self._error('İşlem zaman aşımına uğradı; durduruldu.')))
   self._resolve_async=registry is None;self._pending_discovery=None;self._request_id='';self._origin_id='';self._choices=[];self._choice_deadline=0
+  self._assumed_note=''
+  self._package_suggestion={}
   self.window_control=WindowControl()
   self.registry=registry or DesktopRegistry();self.launcher=launcher or launch;self.presence=presence or foreground_session
   self.gate=Approvals();self.plan=None;self._mode=Mode.ADVICE;self._busy=False;self._desktop=False;self._auto_open=True;self._launching=False
@@ -456,6 +460,34 @@ class ActionService(QObject):
               else is_readonly_telemetry_entry(item))]
  @Property('QVariantList',notify=changed)
  def applicationChoices(self):return list(self._choices)
+ @Property('QVariantMap',notify=changed)
+ def packageSuggestion(self):return dict(self._package_suggestion)
+ @Property(bool,notify=changed)
+ def hasPackageSuggestion(self):return bool(self._package_suggestion.get('package'))
+ def set_package_suggestion(self,action,original,suggested):
+  verb='kur' if action=='package.install' else 'kaldır'
+  self._package_suggestion={
+   'action':str(action),
+   'original':str(original),
+   'package':str(suggested),
+   'verb':verb,
+   'text':f'Şunu mu demek istedin: {suggested}?',
+   'buttonText':f'Evet, {suggested} {verb}',
+  }
+  self.changed.emit()
+ @Slot()
+ def acceptPackageSuggestion(self):
+  s=self._package_suggestion
+  if not s or not s.get('package'):return
+  action,pkg=s['action'],s['package']
+  self._package_suggestion={}
+  self.changed.emit()
+  self.packageSuggestionAccepted.emit(action,pkg)
+ @Slot()
+ def dismissPackageSuggestion(self):
+  if not self._package_suggestion:return
+  self._package_suggestion={}
+  self.changed.emit()
  @Property(str,notify=changed)
  def choiceKind(self):return 'oyun' if getattr(self,'_choice_action','')=='steam.play' else 'uygulama'
  @property
@@ -791,6 +823,9 @@ class ActionService(QObject):
     if self.request_id==plan.id:self._status=result;self.finished.emit(result)
     return
    self._status=result
+   if self._assumed_note and self._assumed_note not in self._status:
+    self._status=self._assumed_note+'. '+self._status
+    self._assumed_note=''
    if plan.action in ('steam.start','steam.play') and 'zaten çalışıyor' not in result:
     self._busy=True;self._save('Doğrulanıyor',result)
     self._game_watch=(plan,time.monotonic()+10);self._game_timer.start()
@@ -798,8 +833,8 @@ class ActionService(QObject):
     dur_ms=max(0,int(round((time.monotonic()-self._exec_started)*1000))) if self._exec_started else None
     self._exec_started=0.0
     self._busy=False
-    self._save('Tamamlandı',result,duration_ms=dur_ms)
-    self.finished.emit(result)
+    self._save('Tamamlandı',self._status,duration_ms=dur_ms)
+    self.finished.emit(self._status)
   except (ValueError,OSError) as exc:self._error(str(exc) if isinstance(exc,PolicyError) else 'Uygulama isteği tamamlanamadı; izin veya hedef değişmiş olabilir. Yeniden planla.')
   self.changed.emit()
  @Slot(int)
@@ -839,10 +874,18 @@ class ActionService(QObject):
    action,params,mode=self._pending_discovery;self._pending_discovery=None;self._busy=False;self.deadline.stop()
    if mode!=self._mode:return
    try:
+    if value.get('not_found'):
+     self._choices=[];self._assumed_note='';self._state='Planlandı'
+     self._status=str(value.get('error') or 'Bu adla kurulu uygulama bulamadım.')
+     self.changed.emit()
+     self.notFoundForModel.emit(str(self._request_id),str(value.get('query') or params.get('app','')))
+     return
     if value.get('choices'):
-     self._choices=value['choices'];self._choice_action='steam.play' if value.get('game_choices') else action;self._choice_deadline=time.monotonic()+60
-     self._status=('Birden fazla oyun var. Sohbetteki işlem kartından oyun adını ve AppID değerini seç; henüz başlatılmadı.' if value.get('game_choices') else 'Birden fazla veya benzer uygulama var. Sohbetteki işlem kartından doğru uygulamayı seç; henüz açılmadı.')
+     self._assumed_note=''
+     self._choices=value['choices'][:3];self._choice_action='steam.play' if value.get('game_choices') else action;self._choice_deadline=time.monotonic()+60
+     self._status=str(value.get('prompt') or ('Birden fazla oyun var. Sohbetteki işlem kartından oyun adını ve AppID değerini seç; henüz başlatılmadı.' if value.get('game_choices') else 'Birden fazla veya benzer uygulama var. Sohbetteki işlem kartından doğru uygulamayı seç; henüz açılmadı.'))
     else:
+     self._assumed_note=str(value.get('assumed_note') or '')
      target=json.loads(value['target'])
      if target.get('game'):
       action='steam.play';params={'game':target['game']['appid']}
@@ -851,7 +894,7 @@ class ActionService(QObject):
      from dataclasses import replace
      self.plan=replace(self.plan,id=self._request_id)
      state='Planlandı' if mode==Mode.ADVICE else 'Onay bekliyor'
-     self._status='Uygulama bulundu; tek işlem onayı bekleniyor.'
+     self._status=(self._assumed_note+'. ' if self._assumed_note else '')+'Uygulama bulundu; tek işlem onayı bekleniyor.'
      if not self._save(state,self._status):self.finished.emit(self._status);return
      if self.try_auto_open():return
     self.changed.emit();self.finished.emit(self.describe())

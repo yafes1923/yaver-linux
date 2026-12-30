@@ -466,6 +466,41 @@ _PACKAGE_UPDATE_CAPS = frozenset({
     "packages.prepare_app_update",
 })
 _PACKAGE_SOURCE_CHECK_CAPS = _PACKAGE_INSTALL_CAPS | _PACKAGE_REMOVE_CAPS | _PACKAGE_UPDATE_CAPS
+_FILE_SOURCE_CHECK_CAPS = frozenset({
+    "files.rename",
+    "files.move",
+    "files.write_text",
+})
+_FILE_MUTATION_INTENT_RE = re.compile(
+    r"(?i)\b(?:"
+    r"dosya\w*|klas[öo]r\w*|dizin\w*|belge\w*|metin\w*|not(?:u|ları|lari|a|de|ta)?\b"
+    r"|ta[şs][ıi]\w*|adland[ıi]r\w*|yeniden\s+ad\w*|ismini\s+de[ğg]i[şs]tir\w*|ad[ıi]n[ıi]\s+de[ğg]i[şs]tir\w*"
+    r"|yaz\w*|olu[şs]tur\w*|kaydet\w*|de[ğg]i[şs]tir\w*|d[üu]zenle\w*|g[üu]ncelle\w*|ekle\w*|kopyala\w*|sil\w*"
+    r"|rename|move|write|edit|save|create|update|modify|overwrite|append"
+    r"|file|folder|dir|directory|document|note|path"
+    r")\b|[/~]\S+|\.[a-z0-9]{1,8}\b"
+)
+
+
+def _has_file_mutation_intent(user_text: str) -> bool:
+    q = str(user_text or "").strip()
+    if not q:
+        return False
+    return bool(_FILE_MUTATION_INTENT_RE.search(q))
+
+
+def _file_target_exists(params: dict[str, Any], workspace_root: str = "") -> bool:
+    raw = str(params.get("path") or params.get("destination") or "").strip()
+    if not raw:
+        return False
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        base = Path(workspace_root).expanduser() if workspace_root else Path.home()
+        p = base / p
+    try:
+        return p.exists()
+    except OSError:
+        return False
 _STRICT_PACKAGE_DENY_CAPS = frozenset({
     "packages.prepare_install",
     "packages.prepare_uninstall",
@@ -480,10 +515,11 @@ _NATURAL_PACKAGE_ALIASES: dict[str, tuple[str, ...]] = {
     "gwenview": ("resim görüntüleyici", "görsel görüntüleyici"),
     "vlc": ("video oynatıcı", "medya oynatıcı"),
 }
-_PKG_INSTALL_POS_RE = re.compile(r"(?i)\b(?:kur\w*|y[üu]kle\w*|derle\w*|install\w*|build\w*)\b")
+_PKG_INSTALL_POS_RE = re.compile(r"(?i)\b(?:kur\w*|y[üu]kle\w*|indir\w*|derle\w*|install\w*|build\w*)\b")
 _PKG_INSTALL_NEG_RE = re.compile(
     r"(?i)\b(?:kurma(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|y[üu]kleme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|"
-    r"derleme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|kurmadan|do\s+not\s+(?:install|build)|don'?t\s+(?:install|build)|never\s+install)\b"
+    r"indirme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|"
+    r"derleme(?:y[ıi]n(?:[ıi]z)?|s[ıi]n)?|kurmadan|indirmeden|do\s+not\s+(?:install|build)|don'?t\s+(?:install|build)|never\s+install)\b"
 )
 _PKG_REMOVE_POS_RE = re.compile(r"(?i)\b(?:kald[ıi]r\w*|sil\w*|uninstall\w*|remove\w*)\b")
 _PKG_REMOVE_NEG_RE = re.compile(
@@ -624,6 +660,7 @@ def derive_request_source(
     attachments: tuple[str, ...] = (),
     capability: str = "",
     params: dict[str, Any] | None = None,
+    workspace_root: str = "",
 ) -> str:
     """Compute the real request source for `evaluate_approval_policy`.
 
@@ -657,6 +694,11 @@ def derive_request_source(
         pkg = str(p.get("package") or p.get("ref") or p.get("repo") or "").strip()
         resolved_from = str(p.get("resolved_from") or "").strip()
         if pkg and not _package_target_matches_user_text(pkg, q, atts, resolved_from=resolved_from):
+            return "model"
+    if cap in _FILE_SOURCE_CHECK_CAPS and not atts and not _has_file_mutation_intent(q):
+        if cap in ("files.rename", "files.move"):
+            return "model"
+        if cap == "files.write_text" and _file_target_exists(p, workspace_root=workspace_root):
             return "model"
     return "user"
 
@@ -1195,7 +1237,22 @@ class AuthorizationEngine:
             attachments=req.attachments,
             capability=cap,
             params=params,
+            workspace_root=effective_root,
         )
+        # Refuse file rename/move/overwrite when the user request contains no file operation at all.
+        if (
+            cap in _FILE_SOURCE_CHECK_CAPS
+            and effective_source == "model"
+            and not req.attachments
+            and not _has_file_mutation_intent(effective_query)
+            and (cap in ("files.rename", "files.move") or _file_target_exists(params, workspace_root=effective_root))
+        ):
+            return _finish(
+                "deny",
+                "file_not_requested",
+                f"capability={cap} source=model no file intent in turn",
+                "Bu istek bir dosya işlemi içermiyor; dosyaya dokunulmadı.",
+            )
         # Package operations not requested by the user must be explicitly denied without opening a card.
         if cap in _STRICT_PACKAGE_DENY_CAPS and effective_source == "model":
             if _has_positive_package_intent(cap, effective_query) and not req.exact_match:

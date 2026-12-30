@@ -184,7 +184,9 @@ def _clean_app_target(raw_target: str) -> str:
     t = re.sub(r"\s+(?:uygulamasini|uygulamasi|programini|programi|penceresini|penceresi)$", "", t).strip()
     t = _TURKISH_ACCUSATIVE_SUFFIX_RE.sub("", t).strip()
     if "'" in t:
-        t = t.split("'", 1)[0].strip()
+        # "gimp'in" is the app itself; "kate'te belgeyi" is work INSIDE the app and must not open or close the whole app.
+        m = re.fullmatch(r"([^']+)'(?!(?:de|da|te|ta|den|dan|ten|tan)$)[a-z]{1,4}", t)
+        t = m.group(1).strip() if m else ""
     return t
 
 

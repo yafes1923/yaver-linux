@@ -6,6 +6,22 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 _Henüz yeni bir değişiklik yok._
 
+## [0.3.0] - 2026-12-30
+
+### Yenilikler
+- **MK v1, yeni fare ve klavye motoru:** "hesap makinesini aç, 3846 çarpı 57 kaç eder", "KWrite'a şunu yaz ve kaydet" gibi işleri programların içinde kendisi yapar. Tam Yetki modunda istediğin iş için ayrıca onay sormaz; silme, dışarı gönderme gibi kritik ve istemediğin adımlar korunur. "Dur" yazınca durur.
+- **MK v1'i açmak için:** Ayarlar'da "MK v1 · Masaüstü kontrolü" iznini bir kez aç. Hazır gelir, ek program kurman gerekmez (64 bit Intel/AMD).
+- **Yazım hatası hoşgörüsü:** "hesap makiesini aç", "fierfox aç" gibi küçük yanlışlarda doğru uygulamayı bulur.
+
+### Düzeltmeler
+- Paket adı aranırken pencere artık donmuyor; arama sürerken "dur" diyebilirsin.
+- "kate'te belgeyi kapat" gibi bir istek artık programın tamamını kapatmıyor.
+
+### Bilinen sınırlar
+- MK v1 gerçek kullanımda yalnız Debian 13 + KDE Plasma (Wayland) üzerinde denendi. CachyOS/Arch ve başka masaüstleri henüz denenmedi.
+- Bir masaüstü işi yavaş bilgisayarda yaklaşık 20 saniye sürebilir. Çift tıklama bazı programlarda tutmayabilir.
+- Yanlış yazılmış paket adları ("krulr kur") henüz kendiliğinden düzeltilmiyor.
+
 ## [0.2.0] - 2026-12-30
 
 Bu güncelleme **zorunludur**. Sen kurana kadar Yaver uyarıyı gösterir ve değişiklik yapan işlerde her seferinde onay ister. Hesapların, ayarların, hafızan ve dosyaların korunur; internet yokken kısıtlama uygulanmaz.

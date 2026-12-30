@@ -9,10 +9,12 @@ ColumnLayout {
     spacing: 8
     readonly property bool hasPendingAction: backend.actions.active && !!backend.actions.preview.id
     readonly property bool hasChoices: backend.actions.applicationChoices.length > 0
+    readonly property var pkgSuggestion: backend.actions.packageSuggestion || ({})
+    readonly property bool hasPackageSuggestion: !!backend.actions.hasPackageSuggestion
     readonly property bool hasWorkflow: backend.desktopTasks.active
     readonly property bool hasAgentPlan: !!backend.agent && backend.agent.active
     readonly property bool showStatus: hasPendingAction || backend.actions.busy || (backend.actions.status.length > 0 && !backend.actions.status.startsWith("Açık kullanıcı isteğinden"))
-    visible: hasPendingAction || hasChoices || hasWorkflow || hasAgentPlan
+    visible: hasPendingAction || hasChoices || hasPackageSuggestion || hasWorkflow || hasAgentPlan
 
     ApprovalCard {
         objectName: "agentPlanCard"
@@ -159,6 +161,33 @@ ColumnLayout {
             text: "Seçimi iptal et"
             quiet: true
             onClicked: backend.actions.cancel()
+        }
+    }
+
+    ApprovalCard {
+        objectName: "packageSuggestionCard"
+        Layout.fillWidth: true
+        visible: taskCardRoot.hasPackageSuggestion
+        title: (taskCardRoot.pkgSuggestion && taskCardRoot.pkgSuggestion.text) ? taskCardRoot.pkgSuggestion.text : "Paket önerisi"
+        glyph: "layers"
+        privileged: false
+        Flow {
+            Layout.fillWidth: true
+            spacing: 8
+            ActionButton {
+                objectName: "acceptPackageSuggestion"
+                primary: true
+                implicitHeight: 32
+                text: (taskCardRoot.pkgSuggestion && taskCardRoot.pkgSuggestion.buttonText) ? taskCardRoot.pkgSuggestion.buttonText : "Evet"
+                onClicked: backend.actions.acceptPackageSuggestion()
+            }
+            ActionButton {
+                objectName: "dismissPackageSuggestion"
+                quiet: true
+                implicitHeight: 32
+                text: "İptal"
+                onClicked: backend.actions.dismissPackageSuggestion()
+            }
         }
     }
 

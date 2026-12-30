@@ -1414,6 +1414,57 @@ Rectangle {
 
                                 Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 2; Layout.bottomMargin: 2 }
 
+                                Text { text: "MK v1 · Masaüstü kontrolü"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
+                                UiSwitch {
+                                    objectName: "desktopEnginePermissionSwitch"
+                                    text: "Masaüstü kontrolü"
+                                    checked: Boolean(backend.desktopEnginePermissionEnabled)
+                                    onToggled: backend.setDesktopEnginePermission(checked)
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    color: theme.muted
+                                    font.pixelSize: 12
+                                    text: "Bu kalıcı bir KWin iznidir: motorun ekranı görmesi ve fare/klavye kullanması için bir .desktop kaydı eklenir. Kendiliğinden açılmaz; anahtarı kapattığında kayıt silinir ve çalışan motor hemen durdurulur."
+                                }
+                                Text {
+                                    objectName: "desktopEngineBuildStatusText"
+                                    visible: Boolean(backend.desktopEngineBuildMessage && backend.desktopEngineBuildMessage.length > 0)
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    textFormat: Text.PlainText
+                                    color: backend.desktopEngineBuildState === "ready" ? theme.success : (backend.desktopEngineBuildState === "building" ? theme.accent : theme.warning)
+                                    font.pixelSize: 12
+                                    text: backend.desktopEngineBuildMessage || ""
+                                }
+                                Flow {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    ActionButton {
+                                        objectName: "buildDesktopEngineBtn"
+                                        text: backend.desktopEngineBuildState === "building" ? "Derleniyor…" : "Motoru derle / yenile"
+                                        quiet: true
+                                        enabled: backend.desktopEngineBuildState !== "building"
+                                        onClicked: backend.startDesktopEngineBuild()
+                                    }
+                                    ActionButton {
+                                        objectName: "installCargoBtn"
+                                        visible: backend.desktopEngineBuildState === "cargo_missing"
+                                        text: "cargo kur"
+                                        onClicked: backend.suggestInstallCargo()
+                                    }
+                                    ActionButton {
+                                        objectName: "stopDesktopEngineBtn"
+                                        visible: Boolean(backend.desktopEngineBusy || backend.desktopEngineRunning)
+                                        text: "Motoru durdur"
+                                        quiet: true
+                                        onClicked: backend.stopDesktopEngine()
+                                    }
+                                }
+
+                                Rectangle { Layout.fillWidth: true; height: 1; color: theme.borderSubtle; Layout.topMargin: 2; Layout.bottomMargin: 2 }
+
                                 Text { text: "Yetkili Muhafız sistem koruması (Arch/CachyOS paketi)"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
                                 Text {
                                     objectName: "helperLifecycleStatusText"

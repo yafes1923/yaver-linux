@@ -450,6 +450,7 @@ class PackageServiceTests(QtTests):
             try:
                 with patch.object(b.packages.worker,'submit',return_value=True) as preview,patch.object(b.provider,'send') as cloud:
                     self.assertTrue(b.sendMessage('Discord indir'))
+                    self.wait(lambda: preview.called)
                     self.assertEqual(preview.call_args.args[0],{'operation':'install','package':'discord','mode':'Root'})
                     review=make_review('install','discord','Root',[change()]);b.packages.worker.result.emit({'review':review,'digest':digest(review)})
                     self.assertFalse(b.busy);self.assertIn('discord',b.messages[-1]['text']);self.assertIn('extra',b.messages[-1]['text'])

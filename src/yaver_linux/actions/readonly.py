@@ -71,7 +71,10 @@ def execute(action,params,runner=run_argv,structured=False):
    if not matches or suggested:
     from .steam import SteamLibrary
     if SteamLibrary().matches(checked['app']):return execute('steam.resolve',{'game':checked['app']},runner,structured)
-   return registry.resolution(checked['app'])
+   try:
+    return registry.resolution(checked['app'])
+   except PolicyError as exc:
+    return {'not_found':True,'query':checked['app'],'error':str(exc)}
   apps=[{'id':r['id'],'name':r['name'],'launchable':r['launchable'],'reason':r['reason']} for r in registry.discover() if not r['noDisplay']]
   text='Kurulu masaüstü uygulamaları ('+str(len(apps))+'):\n'+'\n'.join(r['name']+(' · '+r['reason'] if not r['launchable'] else '') for r in apps[:200])
   if len(apps)>200:text+='\nİlk 200 kayıt gösterildi; uygulama adıyla arayabilirsin.'

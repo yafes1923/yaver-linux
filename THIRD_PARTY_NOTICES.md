@@ -32,6 +32,7 @@ Yaver Linux (**GPL-3.0-or-later**) aşağıdaki açık kaynak bileşen ve kütü
 | trafilatura | Web sayfası metin ayıklama | Apache-2.0 | — |
 | requests | HTTP istemcisi | Apache-2.0 | Dolaylı bağımlılık |
 | computer-use-linux (`agent-sh/computer-use-linux`) | AT-SPI ve Wayland masaüstü denetimi (MCP) | MIT | Sürümlü yerel ikili; kendi reposunda uyarlanmış Apache-2.0 bildirimleri yer alır |
+| Rust paketleri: `libc`, `serde_json`, `serde_core`, `itoa`, `memchr`, `zmij`, `jpeg-encoder` | MK v1 çekirdeği (`motor/ikili/` içinde derlenmiş olarak) | MIT / Apache-2.0 / Unlicense; `jpeg-encoder` ayrıca IJG | Sürümler `motor/rust/Cargo.lock` içinde |
 | Bubblewrap (`bwrap`) | Kum havuzu yalıtımı | LGPL-2.0-or-later | Sistem paketi |
 | ClamAV | İsteğe bağlı virüs imza taraması | GPL-2.0 | Sistem paketi; ayrı süreç/CLI olarak çağrılır |
 

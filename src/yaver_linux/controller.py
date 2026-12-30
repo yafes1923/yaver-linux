@@ -313,6 +313,9 @@ class Controller(QObject):
     _proactiveReady = Signal(dict)
     privacyRollbackChanged = Signal()
     turnFinished = Signal(str)
+    desktopEngineChanged = Signal()
+    _desktopEngineDone = Signal(object, str)
+    _packageResolved = Signal(int, object)
 
     @Slot()
     def showVoiceSetup(self): self.voiceSetupRequested.emit()
@@ -470,6 +473,23 @@ class Controller(QObject):
             self._quota_wait_timer.start(20000)  # work left over from the previous run
         for _qp in (self.codex_provider, self.acp_provider, self.openai_provider):
             _qp.quota_ledger = self._quota_ledger
+        from .agent.desktop_engine import DesktopEngine
+        self._pending_desktop_engine_task = ''
+        self._pending_desktop_engine_source = 'typed'
+        self._desktop_engine_turn_request = None
+        self._desktop_engine = DesktopEngine(
+            log_dir=Path(runtime) / 'motor',
+            can_start_agy=self._can_start_motor_agy,
+            quota_ledger=self._quota_ledger,
+            on_build_progress=lambda _st: QTimer.singleShot(0, self.desktopEngineChanged.emit),
+            audit_log=lambda cat, msg: self._recordOnGui.emit(cat, msg),
+        )
+        self._desktop_engine.set_mode('tam' if self._mode is Mode.ROOT else 'oneri')
+        self._desktopEngineDone.connect(self._on_desktop_engine_done)
+        self._pkg_resolve_seq: int = 0
+        self._pkg_resolve_cancel: threading.Event | None = None
+        self._pkg_resolve_context: dict | None = None
+        self._packageResolved.connect(self._on_package_resolved, Qt.ConnectionType.QueuedConnection)
         self.provider = (
             self.openai_provider
             if self._chat_provider == 'openai_api'
@@ -561,6 +581,7 @@ class Controller(QObject):
 
             parent=self,
         )
+        self._bind_desktop_engine()
         self._controlReleased.connect(self._on_control_released)  # emitted by the KWin watcher thread
         self._agent.desktop_backend.on_guide = self._guideStep.emit
         self._guideStep.connect(self._show_guide_step)
@@ -912,6 +933,10 @@ class Controller(QObject):
             self._actions.started.connect(self._action_started)
         if hasattr(self._actions, 'reminderTriggered'):
             self._actions.reminderTriggered.connect(self._reminder_triggered)
+        if hasattr(self._actions, 'notFoundForModel'):
+            self._actions.notFoundForModel.connect(self._action_not_found_for_model)
+        if hasattr(self._actions, 'packageSuggestionAccepted'):
+            self._actions.packageSuggestionAccepted.connect(self._on_package_suggestion_accepted)
         self._actions.setAutoOpenAllowed(True)
         self._wire_provider(self.codex_provider)
         self._wire_provider(self.acp_provider)
@@ -2542,7 +2567,7 @@ class Controller(QObject):
                     return m.group(1).strip().lower()
         return ''
 
-    def _resolve_natural_package(self, action, raw_params):
+    def _resolve_natural_package(self, action, raw_params, *, cancel_event=None):
         """Resolve natural-language Turkish package phrases, inflections, and conversational refs
         to verified distro packages before strict execution-boundary validation."""
         if action not in ('package.install', 'package.remove', 'package.query'):
@@ -2569,30 +2594,35 @@ class Controller(QObject):
         from .actions.native_alpm import YAVER_HELPER_PACKAGE
         if family != 'debian' and action == 'package.install' and pkg_raw == YAVER_HELPER_PACKAGE:
             return clean_params, 'Yaver yardımcı paketi imzalı yerel depo üzerinden denetleniyor.'
+        if cancel_event is not None and cancel_event.is_set():
+            return clean_params, ''
         from .agent.system_ops import PKG_NAME_RE, run_safe_argv
+        _cancel_kw = {'cancel_event': cancel_event} if cancel_event is not None else {}
         exact_ok = bool(PKG_NAME_RE.fullmatch(pkg_raw))
         if exact_ok and family == 'debian':
             from .agent.app_install import _apt_cache_policy, _dpkg_installed_version
             if action == 'package.install':
-                iv, cv = _apt_cache_policy(pkg_raw)
+                iv, cv = _apt_cache_policy(pkg_raw, **_cancel_kw)
                 if iv or cv:
                     return clean_params, ''
             else:
-                if _dpkg_installed_version(pkg_raw):
+                if _dpkg_installed_version(pkg_raw, **_cancel_kw):
                     return clean_params, ''
         elif exact_ok:
             if action == 'package.install':
-                probe = run_safe_argv(['/usr/bin/pacman', '-Si', '--', pkg_raw], timeout_s=4.0)
+                probe = run_safe_argv(['/usr/bin/pacman', '-Si', '--', pkg_raw], timeout_s=4.0, **_cancel_kw)
                 if probe['exit_code'] == 0:
                     return clean_params, ''
             else:
-                probe = run_safe_argv(['/usr/bin/pacman', '-Q', '--', pkg_raw], timeout_s=4.0)
+                probe = run_safe_argv(['/usr/bin/pacman', '-Q', '--', pkg_raw], timeout_s=4.0, **_cancel_kw)
                 if probe['exit_code'] == 0:
                     return clean_params, ''
+        if cancel_event is not None and cancel_event.is_set():
+            return clean_params, ''
         # Installed-package discovery for Turkish inflections without apostrophe
         # (e.g. "htopu", "firefoxu", "vlcyi", "btopu" -> match ONLY against real installed packages).
         if family != 'debian' and action in ('package.remove', 'package.query') and Path('/usr/bin/pacman').is_file():
-            q_all = run_safe_argv(['/usr/bin/pacman', '-Qq'], timeout_s=4.0, max_bytes=262144)
+            q_all = run_safe_argv(['/usr/bin/pacman', '-Qq'], timeout_s=4.0, max_bytes=262144, **_cancel_kw)
             if q_all['exit_code'] == 0 and q_all['output']:
                 installed_set = {ln.strip().lower() for ln in q_all['output'].splitlines() if ln.strip()}
                 low_cand = pkg_raw.strip().lower()
@@ -2610,6 +2640,13 @@ class Controller(QObject):
                 if m_apos and m_apos.group(1) in installed_set:
                     stem = m_apos.group(1)
                     return dict(clean_params, package=stem), f"'{pkg_raw}' → kurulu paket {stem}"
+                # Typo check on installed packages: NEVER auto-remove; suggest card only.
+                if action == 'package.remove':
+                    from .typo import match_candidates
+                    _inst_cands = [(p, p, (p,)) for p in sorted(installed_set) if PKG_NAME_RE.fullmatch(p)]
+                    _typo_res = match_candidates(low_cand, _inst_cands, max_suggestions=3, allow_fuzzy=True, auto_apply_fuzzy=False)
+                    if _typo_res.status == 'single' and _typo_res.best:
+                        raise PolicyError(f"__TYPO_SUGGEST__:{action}:{pkg_raw}:{_typo_res.best}")
         # Only attempt safe natural-language resolution (reject shell metachars/flags)
         from .agent.app_install import QUERY_RE
         query_ok = bool(_DEBIAN_QUERY_RE.fullmatch(pkg_raw)) if family == 'debian' else bool(QUERY_RE.fullmatch(pkg_raw))
@@ -2620,8 +2657,13 @@ class Controller(QObject):
             from .agent.app_install import AppInstallService
             app_svc = AppInstallService()
         try:
-            res = app_svc.resolve_package_candidates(pkg_raw)
+            if cancel_event is not None:
+                res = app_svc.resolve_package_candidates(pkg_raw, cancel_event=cancel_event)
+            else:
+                res = app_svc.resolve_package_candidates(pkg_raw)
         except PolicyError:
+            return clean_params, ''
+        if cancel_event is not None and cancel_event.is_set():
             return clean_params, ''
         rec = res.get('recommended')
         cands = res.get('candidates') or []
@@ -2632,6 +2674,16 @@ class Controller(QObject):
                 note = f"'{pkg_raw}' → kurulu paket {resolved}"
                 return dict(clean_params, package=resolved), note
             if inst_cands and family == 'debian' and action == 'package.remove':
+                from .typo import match_candidates
+                _typo_res = match_candidates(
+                    pkg_raw,
+                    [(c['package'], c['package'], (c['package'],)) for c in inst_cands],
+                    max_suggestions=3,
+                    allow_fuzzy=True,
+                    auto_apply_fuzzy=False,
+                )
+                if _typo_res.status == 'single' and _typo_res.best:
+                    raise PolicyError(f"__TYPO_SUGGEST__:{action}:{pkg_raw}:{_typo_res.best}")
                 # The name did not match a package exactly; removing a guess is never acceptable.
                 opts = '\n'.join(f"• {c['package']} ({c['version']}): {c['description']}" for c in inst_cands[:5])
                 raise PolicyError(f"'{pkg_raw}' adında kurulu bir paket yok. Bunlardan birini mi kaldırmak istiyorsun? Paket adıyla söyle:\n{opts}")
@@ -2645,9 +2697,30 @@ class Controller(QObject):
         # package.install
         if rec and not res.get('ambiguous'):
             resolved = rec['package']
+            if resolved.casefold() != pkg_raw.casefold():
+                from .typo import match_candidates
+                _typo_res = match_candidates(
+                    pkg_raw,
+                    [(resolved, resolved, (resolved,))],
+                    max_suggestions=1,
+                    allow_fuzzy=True,
+                    auto_apply_fuzzy=False,
+                )
+                if _typo_res.status == 'single' and _typo_res.best:
+                    raise PolicyError(f"__TYPO_SUGGEST__:{action}:{pkg_raw}:{_typo_res.best}")
             note = f"'{pkg_raw}' isteği resmî {res['distro']['pretty_name']} depolarında {rec['repo']}/{resolved} ({rec['version']}) paketine çözümlendi."
             return dict(clean_params, package=resolved), note
         if cands:
+            from .typo import match_candidates
+            _typo_res = match_candidates(
+                pkg_raw,
+                [(c['package'], c['package'], (c['package'],)) for c in cands],
+                max_suggestions=3,
+                allow_fuzzy=True,
+                auto_apply_fuzzy=False,
+            )
+            if _typo_res.status == 'single' and _typo_res.best:
+                raise PolicyError(f"__TYPO_SUGGEST__:{action}:{pkg_raw}:{_typo_res.best}")
             opts = '\n'.join(f"• {c['repo']}/{c['package']} ({c['version']}): {c['description']}" for c in cands[:5])
             raise PolicyError(f"'{pkg_raw}' için birden fazla uyumlu paket adayı bulundu. Kurmak istediğin paketi belirt:\n{opts}")
         fp_note = f" Flatpak seçeneği: {', '.join(res['flatpak_matches'][:3])}." if res.get('flatpak_matches') else ''
@@ -2655,17 +2728,115 @@ class Controller(QObject):
         distro_label = res['distro']['pretty_name'] if family == 'debian' else f"{res['distro']['pretty_name']} / Arch"
         raise PackageNotInOfficialRepos(f"'{pkg_raw}' için resmî {distro_label} depolarında uyumlu paket bulunamadı.{fp_note}")
 
-    def _prepare_package(self,intent):
+    def _cancel_package_resolution(self, *, clear_origin: bool = False) -> bool:
+        cancel = getattr(self, '_pkg_resolve_cancel', None)
+        ctx = getattr(self, '_pkg_resolve_context', None)
+        self._pkg_resolve_cancel = None
+        self._pkg_resolve_context = None
+        self._pkg_resolve_seq = int(getattr(self, '_pkg_resolve_seq', 0)) + 1
+        if cancel is not None:
+            cancel.set()
+        if clear_origin:
+            self._package_origin = None
+        return ctx is not None
+
+    def _start_package_resolution(self, action_intent, text, *, defer_to_agent: bool = False) -> None:
+        self._cancel_package_resolution()
+        token = self._pkg_resolve_seq
+        cancel_event = threading.Event()
+        action, raw = action_intent
+        ctx = {
+            'token': token,
+            'kind': action,
+            'action_intent': action_intent,
+            'text': text,
+            'conversation_id': self._conversation_id,
+            'assistant_index': self._assistant_index,
+            'turn_id': self._turn_id,
+            'defer_to_agent': bool(defer_to_agent),
+        }
+        self._pkg_resolve_cancel = cancel_event
+        self._pkg_resolve_context = ctx
+
+        def _worker():
+            try:
+                resolved_raw, resolution_note = self._resolve_natural_package(
+                    action, raw, cancel_event=cancel_event
+                )
+            except Exception as exc:
+                if cancel_event.is_set():
+                    return
+                self._packageResolved.emit(token, {'ok': False, 'error': exc})
+                return
+            if cancel_event.is_set():
+                return
+            self._packageResolved.emit(token, {
+                'ok': True,
+                'resolved_raw': resolved_raw,
+                'note': resolution_note,
+            })
+
+        threading.Thread(target=_worker, daemon=True, name='yaver-pkg-resolve').start()
+
+    @Slot(int, object)
+    def _on_package_resolved(self, token: int, payload: object) -> None:
+        if self._closed:
+            return
+        ctx = self._pkg_resolve_context
+        cancel = self._pkg_resolve_cancel
+        if ctx is None or token != self._pkg_resolve_seq or token != ctx['token']:
+            return
+        if cancel is not None and cancel.is_set():
+            return
+        if (ctx['conversation_id'] != self._conversation_id
+                or ctx['turn_id'] != self._turn_id
+                or ctx['assistant_index'] != self._assistant_index):
+            self._cancel_package_resolution(clear_origin=True)
+            return
+        self._pkg_resolve_context = None
+        self._pkg_resolve_cancel = None
+        data = payload if isinstance(payload, dict) else {}
+        action_intent = ctx['action_intent']
+        text = ctx['text']
+        defer_to_agent = bool(ctx.get('defer_to_agent', False))
+        if ctx['kind'] == 'package.query':
+            if data.get('ok'):
+                action_intent = ('package.query', data['resolved_raw'])
+            self._finish_package_query(action_intent, text)
+            return
+        if not data.get('ok'):
+            self._handle_package_prepare_error(action_intent, text, data.get('error'), defer_to_agent=defer_to_agent)
+            return
+        resolved_raw = data['resolved_raw']
+        resolution_note = data.get('note', '')
+        if defer_to_agent:
+            res_pkg = str((resolved_raw or {}).get('package') or '').strip()
+            if not re.fullmatch(r'[a-z0-9][a-z0-9@._+\-]{0,79}', res_pkg):
+                self._package_origin = None
+                self._deliver_escalated_package_turn(text, '')
+                return
+        try:
+            accepted = self._prepare_package_resolved(action_intent, resolved_raw, resolution_note)
+            if not accepted:
+                self._messages[self._assistant_index]['text'] = 'Başka bir paket işlemi sürüyor.'
+                self._completed('failed')
+        except ValueError as exc:
+            self._handle_package_prepare_error(action_intent, text, exc, defer_to_agent=defer_to_agent)
+
+    def _prepare_package_resolved(self, intent, resolved_raw, resolution_note):
         from .actions.catalog import parameters
-        action,raw=intent
-        resolved_raw, resolution_note = self._resolve_natural_package(action, raw)
-        params=parameters(action,resolved_raw)
+        action, raw = intent
+        params = parameters(action, resolved_raw)
         if resolution_note and self._assistant_index is not None and 0 <= self._assistant_index < len(self._messages):
             self._messages[self._assistant_index]['text'] = resolution_note + '\nPaket kaynağı, bağımlılıklar ve değişiklikler denetleniyor…'
             self.messagesChanged.emit()
-        if action=='aur.install':return self._packages.prepare('install',params['package'],'aur')
+        if action == 'aur.install':
+            return self._packages.prepare('install', params['package'], 'aur')
         if action.startswith('flatpak.'):
-            return self._packages.prepare({'flatpak.install':'install','flatpak.remove':'remove','flatpak.upgrade':'update'}[action],params.get('ref',''),'flatpak',params.get('scope','user'))
+            return self._packages.prepare(
+                {'flatpak.install': 'install', 'flatpak.remove': 'remove', 'flatpak.upgrade': 'update'}[action],
+                params.get('ref', ''), 'flatpak', params.get('scope', 'user'),
+            )
         from .agent.app_install import _package_family
         family, _pretty_name = _package_family()
         _pkg_tainted = False
@@ -2685,10 +2856,21 @@ class Controller(QObject):
         if family == 'debian':
             if hasattr(self._packages, 'set_next_direct_polkit'):
                 self._packages.set_next_direct_polkit(False)
-            return self._packages.prepare({'package.install':'install','package.remove':'remove','system.update':'update'}[action],params.get('package',''),'apt','system')
+            return self._packages.prepare(
+                {'package.install': 'install', 'package.remove': 'remove', 'system.update': 'update'}[action],
+                params.get('package', ''), 'apt', 'system',
+            )
         if hasattr(self._packages, 'set_next_direct_polkit'):
             self._packages.set_next_direct_polkit(self._mode == Mode.ROOT)
-        return self._packages.prepare({'package.install':'install','package.remove':'remove','system.update':'update'}[action],params.get('package',''))
+        return self._packages.prepare(
+            {'package.install': 'install', 'package.remove': 'remove', 'system.update': 'update'}[action],
+            params.get('package', ''),
+        )
+
+    def _prepare_package(self, intent):
+        action, raw = intent
+        resolved_raw, resolution_note = self._resolve_natural_package(action, raw)
+        return self._prepare_package_resolved(intent, resolved_raw, resolution_note)
 
     def _package_history(self,identity,title,state,text):
         if not self._actions.store:
@@ -3173,6 +3355,27 @@ class Controller(QObject):
         if phase in ('partial', 'failed'):
             self._notify_desktop_result(phase, str(identity), (self._stream_completed_ms or 0) / 1000, 1)
 
+    def _action_not_found_for_model(self, identity, _query):
+        """When no installed app matches an open/focus/close request, hand off to the model instead of failing."""
+        if not self._action_chat_id or str(identity) != str(self._action_chat_id) or self._assistant_index is None:
+            return
+        self._action_chat_id = None
+        turn_text = str(self._turn_query or '').strip()
+        self._messages[self._assistant_index]['text'] = ''
+        self._turn_screen_diag['route'] = 'agent'
+        if turn_text and (self._use_native_runtime() or getattr(self, 'provider', None) is not None):
+            self._deliver_model(turn_text, [])
+            return
+        self._messages[self._assistant_index]['text'] = self._actions.status or 'Bu adla kurulu uygulama bulamadım.'
+        self._completed('failed')
+
+    def _on_package_suggestion_accepted(self, action, package):
+        """Run the user-confirmed package name from the 'Şunu mu demek istedin?' suggestion card."""
+        if action not in ('package.install', 'package.remove') or not package:
+            return
+        verb = 'kur' if action == 'package.install' else 'kaldır'
+        self.prepareTask(f'{package} {verb}')
+
     def mark_memory_mutated_in_turn(self) -> None:
         """Record that durable SQLite memory was modified during an active agent turn so provider threads
         and conversation caches are cleanly invalidated as soon as the turn finishes."""
@@ -3213,6 +3416,7 @@ class Controller(QObject):
     @Slot(str)
     def openConversation(self, ident):
         if self._busy or self._memory.busy: return
+        self._cancel_package_resolution(clear_origin=True)
         self.stopVideoPlayback('')
         self.setActiveVideoId('')
         if self._voice.continuous:
@@ -3248,6 +3452,8 @@ class Controller(QObject):
         self._agent_messages={pid:ref for pid,ref in self._agent_messages.items() if ref[0] not in conv_ids}
         if self._package_origin and self._package_origin[0] in conv_ids:
             self._package_origin = None
+        if self._pkg_resolve_context and self._pkg_resolve_context.get('conversation_id') in conv_ids:
+            self._cancel_package_resolution(clear_origin=True)
 
     def _memory_result(self, ident, result):
         action = self._memory_requests.pop(ident, None)
@@ -3257,6 +3463,7 @@ class Controller(QObject):
             self._drop_conversation_state(set(pruned))
         if not action:
             if result.get('cleared_history'):
+                self._cancel_package_resolution(clear_origin=True)
                 self._quota_wait.clear()
                 self.provider.reset_conversation()
                 self._live_context = []
@@ -3327,6 +3534,7 @@ class Controller(QObject):
         elif kind=='clear_history':
             if value!=self._conversation_id or self._assistant_index is None:return
             if result.get('cleared_history'):
+                self._cancel_package_resolution(clear_origin=True)
                 self._quota_wait.clear()
                 self.provider.reset_conversation()
                 self._live_context=[]
@@ -7371,6 +7579,8 @@ class Controller(QObject):
                 rt.on_mode_changed(mode)
         self._packages.set_mode(mode,preserve_pending=getattr(self,'_preserve_package_transaction',False))
         self._desktop_tasks.mode_changed()
+        if hasattr(self, '_desktop_engine'):
+            self._desktop_engine.set_mode('tam' if mode is Mode.ROOT else 'oneri')
         self.root_timeout.stop()
         self._record("güvenlik", f"Mod: {mode.value}. Sistem işlemleri ayrı onay ve sistem yetkilendirmesi gerektirir.")
         self.stateChanged.emit()
@@ -8914,6 +9124,127 @@ class Controller(QObject):
             return False
         return decision.allowed and not decision.requires_approval
 
+    def _handle_package_prepare_error(self, action_intent, text, exc, *, defer_to_agent: bool = False):
+        if not isinstance(exc, ValueError):
+            err_msg = str(exc)
+            self._messages[self._assistant_index]['text'] = err_msg
+            self._completed('failed')
+            return True
+        err_raw = str(exc)
+        if err_raw.startswith('__TYPO_SUGGEST__:'):
+            parts = err_raw.split(':', 3)
+            if len(parts) == 4:
+                _t_action, _t_orig, _t_sugg = parts[1], parts[2], parts[3]
+                self._package_origin = None
+                if hasattr(self._actions, 'set_package_suggestion'):
+                    self._actions.set_package_suggestion(_t_action, _t_orig, _t_sugg)
+                self._messages[self._assistant_index]['text'] = f"Şunu mu demek istedin: {_t_sugg}?"
+                self._completed('completed')
+                return True
+        if defer_to_agent and isinstance(exc, PolicyError):
+            cand_pkg = str((action_intent[1] or {}).get('package') or '').strip()
+            if ' ' in cand_pkg and len(cand_pkg.split()) >= 3:
+                self._package_origin = None
+                self._deliver_escalated_package_turn(text, '')
+                return True
+        escalation = package_escalation_note(exc, action_intent, text,
+                                             can_escalate=self._use_native_runtime())
+        if escalation:
+            # Ready-made path failed: hand the same turn to AI-assisted problem solving instead of stopping.
+            self._package_origin = None
+            candidate = package_context_name((action_intent[1] or {}).get("package"), self._messages)
+            if candidate:
+                escalation += (
+                    f" Sohbetteki olası açılım {candidate}. Önce bu adla kaynağı ve yayıncıyı doğrula. "
+                    "Eşleşme belirsizse kurulumdan önce sor."
+                )
+            self._messages[self._assistant_index]['text'] = ''
+            self._turn_screen_diag['route'] = 'agent'
+            self._record('paket', 'Resmî depoda aday yok; görev AI destekli kaynak araştırmasına devredildi.')
+            self._deliver_escalated_package_turn(text, escalation)
+            return None
+        err_msg = str(exc)
+        self._messages[self._assistant_index]['text'] = err_msg
+        if self._actions.store is not None:
+            try:
+                pkg_label = str((action_intent[1] or {}).get('package') or (action_intent[1] or {}).get('ref') or action_intent[0])
+                self._actions.store.save_package(
+                    f"pkg-{self._turn_id}",
+                    f"Paket işlemi ({pkg_label})",
+                    'Başarısız',
+                    err_msg,
+                    mode=self._mode.value,
+                    risk='2 · Orta',
+                    error=err_msg[:300],
+                )
+                self._actions._history = self._actions.store.recent(HISTORY_UI_LIMIT)
+                self._actions.changed.emit()
+            except (ValueError, OSError, sqlite3.Error):
+                pass
+        self._completed('failed')
+        return True
+
+    def _deliver_escalated_package_turn(self, text: str, escalation_note: str) -> None:
+        if self._closed or self._assistant_index is None:
+            return
+        software = self._metrics.get('inventory', {}).get('software', {})
+        if self._mode is Mode.ROOT and self._use_native_runtime():
+            mode_ctx_note = (
+                'Root modundasın: desteklenen yerel araçları ve yetkili sistem/paket güncelleme akışını '
+                '(`packages_prepare_system_update`, `packages_prepare_install` vb.) onay ve Polkit sınırları içinde kullanabilirsin; '
+                'Yaver’in desteklediği işlemler için kullanıcıya terminal komutu kopyalatma.'
+            )
+        else:
+            mode_ctx_note = (
+                'Sadece Öneri modundasın: sistem değişikliği, paket kurulumu veya sistem güncellemesi yürütme; '
+                'gerekirse Root moduna geçilmesi gerektiğini belirt.'
+            )
+        outgoing = text + '\n[Doğrulanmış sistem bağlamı: ' + str(software) + '. Dağıtım ve paket yöneticisi doğrulanmadan sistem komutu önerme. ' + mode_ctx_note + ' Disk veya sistem ölçümü için kullanıcıdan terminal komutu çalıştırmasını isteme; eski sohbet mesajlarındaki yüzdeleri güncel ölçüm gibi sunma.]'
+        if escalation_note:
+            outgoing += '\n' + escalation_note
+        resume_brief = getattr(self, '_resume_brief', '')
+        if resume_brief:
+            outgoing += '\n' + resume_brief
+        preference_hint = getattr(self, '_preference_hint', '')
+        if preference_hint:
+            outgoing += '\n' + preference_hint
+        target_label = "OpenAI API'ye" if self._chat_provider == 'openai_api' else ("Gemini'ye" if self._chat_provider == 'antigravity_acp' else "Codex'e")
+        self._record("sohbet", f"Mesaj {target_label} gönderiliyor; olay günlüğünde içerik yok.")
+        if self._memory.enabled:
+            request = self._memory.request({'op': 'prepare', 'query': text, 'conversation': self._conversation_id,
+                                            'front_app': self._front_app_name if self._mode is Mode.ROOT else None})
+            if not request:
+                self._completed('failed')
+                return
+            self._pending_model = request
+            self._memory_requests[request] = ('prepare', outgoing)
+        else:
+            self._deliver_model(outgoing, [])
+
+    def _finish_package_query(self, action_intent, text):
+        if self._packages.active and not self._packages.busy:
+            self._packages.reject()
+        self._action_request = (self._conversation_id, text)
+        self._actions.propose_intent(action_intent)
+        if self._actions.busy:
+            self._action_chat_id = self._actions.request_id
+            return True
+        if self._actions.plan and self._actions.canExecute:
+            if self._actions.plan.public()['riskNumber'] == 0:
+                self._action_chat_id = self._actions.plan.id
+                self._actions.execute()
+                return True
+            self._action_chat_id = self._actions.plan.id
+            if self._actions.try_auto_open():
+                return True
+            self._action_chat_id = None
+        self._messages[self._assistant_index]['text'] = self._actions.describe()
+        if self._actions.plan:
+            self._messages[self._assistant_index]['operation_turn'] = True
+            self._action_messages[self._actions.plan.id] = (self._conversation_id, self._assistant_index, self._turn_id)
+        self._completed('completed' if self._actions.plan else 'failed')
+        return True
+
     def _dispatch_action(self,action_intent,text,semantic=False):
         self._dialogue_domain='system' if action_intent[0] in ('system.info','system.local','system.metrics','hardware.metrics','disk.usage','system.slowness','services.failed','kernel.errors','network.check') else 'action'
         self._turn_screen_diag['route']='action'
@@ -8925,52 +9256,23 @@ class Controller(QObject):
                 self._actions.reject()
             self._package_origin=(self._conversation_id,self._assistant_index,self._turn_id)
             self._messages[self._assistant_index]['text']='Paket kaynağı, bağımlılıklar ve değişiklikler denetleniyor…'
+            if action_intent[0] in ('package.install', 'package.remove'):
+                defer_to_agent = bool(getattr(self, '_defer_package_to_agent', False))
+                self._defer_package_to_agent = False
+                self.messagesChanged.emit()
+                self._start_package_resolution(action_intent, text, defer_to_agent=defer_to_agent)
+                return True
             try:
                 accepted=self._prepare_package(action_intent)
                 if not accepted:self._messages[self._assistant_index]['text']='Başka bir paket işlemi sürüyor.';self._completed('failed')
             except ValueError as exc:
-                escalation = package_escalation_note(exc, action_intent, text,
-                                                     can_escalate=self._use_native_runtime())
-                if escalation:
-                    # Ready-made path failed: hand the same turn to AI-assisted problem solving instead of stopping.
-                    self._package_origin = None
-                    candidate = package_context_name((action_intent[1] or {}).get("package"), self._messages)
-                    if candidate:
-                        escalation += (
-                            f" Sohbetteki olası açılım {candidate}. Önce bu adla kaynağı ve yayıncıyı doğrula. "
-                            "Eşleşme belirsizse kurulumdan önce sor."
-                        )
-                    self._package_escalation_note = escalation
-                    self._messages[self._assistant_index]['text'] = ''
-                    self._turn_screen_diag['route'] = 'agent'
-                    self._record('paket', 'Resmî depoda aday yok; görev AI destekli kaynak araştırmasına devredildi.')
-                    return None
-                err_msg=str(exc)
-                self._messages[self._assistant_index]['text']=err_msg
-                if self._actions.store is not None:
-                    try:
-                        pkg_label=str((action_intent[1] or {}).get('package') or (action_intent[1] or {}).get('ref') or action_intent[0])
-                        self._actions.store.save_package(
-                            f"pkg-{self._turn_id}",
-                            f"Paket işlemi ({pkg_label})",
-                            'Başarısız',
-                            err_msg,
-                            mode=self._mode.value,
-                            risk='2 · Orta',
-                            error=err_msg[:300],
-                        )
-                        self._actions._history = self._actions.store.recent(HISTORY_UI_LIMIT)
-                        self._actions.changed.emit()
-                    except (ValueError,OSError,sqlite3.Error):
-                        pass
-                self._completed('failed')
+                return self._handle_package_prepare_error(action_intent, text, exc)
             return True
         if action_intent[0] == 'package.query':
-            try:
-                resolved_params, _ = self._resolve_natural_package('package.query', action_intent[1])
-                action_intent = ('package.query', resolved_params)
-            except ValueError:
-                pass
+            self._messages[self._assistant_index]['text'] = 'Paket bilgisi denetleniyor…'
+            self.messagesChanged.emit()
+            self._start_package_resolution(action_intent, text)
+            return True
         if self._packages.active and not self._packages.busy:
             self._packages.reject()
         self._action_request=(self._conversation_id,text)
@@ -9087,6 +9389,10 @@ class Controller(QObject):
         if (text and self._deferred_typed_command and not self._busy and not self._from_voice
                 and not control and not cancel_request(text) and self._append_to_waiting_question(text)):
             return True
+        if cancel_request(text) and hasattr(self, '_desktop_engine') and (self._desktop_engine.busy or self._desktop_engine.running):
+            self._desktop_engine.stop()
+            self._append_local_assistant_reply('Masaüstü görevi durduruldu.', user_text=text)
+            return True
         if cancel_request(text) and (self._busy or self._network.busy) and not (self._vision_capture or self._vision_sending or self._pending_vision or self._watch_background):
             self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='text_cancel');return True
         dropped = self._cancel_quota_wait(text)
@@ -9162,6 +9468,8 @@ class Controller(QObject):
             self._clear_vision(True,'Görüntü analizi kullanıcı tarafından iptal edildi.')
             return True
         if text.casefold().strip(' .?!') in ('görevi durdur','işlemi durdur','masaüstü kontrolünü durdur','yaptığın işlemi durdur','yaptigin islemi durdur','çalışan işlemi durdur','ajanı durdur'):
+            if hasattr(self, '_desktop_engine') and (self._desktop_engine.busy or self._desktop_engine.running):
+                self._desktop_engine.stop()
             self._clear_vision(True,'Görev durduruldu; bekleyen ekran görüntüsü bellekten silindi.')
             had_agent = self._agent.active or self._agent.busy
             self._agent.cancel()
@@ -9180,6 +9488,49 @@ class Controller(QObject):
         if self._source_request(text):
             incoming['route']='sources';self._diagnose_screen('routed',trace=incoming);return True
         has_pending_attachments = self._attachments.pendingCount > 0
+        if (
+            not self._busy
+            and not has_pending_attachments
+            and self._mode is Mode.ROOT
+            and hasattr(self, '_desktop_engine')
+        ):
+            pending_q = self._desktop_engine.get_pending_question()
+            if pending_q is not None:
+                from .agent.desktop_engine import (
+                    format_followup_prompt,
+                    is_cancel_followup,
+                    is_new_unrelated_task,
+                )
+                if is_cancel_followup(text):
+                    self._desktop_engine.clear_pending_question()
+                    self._append_local_assistant_reply('Masaüstü görevi iptal edildi.', user_text=text)
+                    return True
+                if is_new_unrelated_task(text):
+                    self._desktop_engine.clear_pending_question()
+                else:
+                    self._desktop_engine.clear_pending_question()
+                    combined = format_followup_prompt(
+                        str(pending_q.get('initial_request') or ''),
+                        str(pending_q.get('question') or ''),
+                        text,
+                    )
+                    self._dispatch_desktop_engine_task(
+                        combined,
+                        source='voice' if self._from_voice else 'typed',
+                        display_user_text=text,
+                    )
+                    return True
+        if (
+            not self._busy
+            and not has_pending_attachments
+            and not self._from_voice
+            and self._mode is Mode.ROOT
+            and hasattr(self, '_desktop_engine')
+        ):
+            from .agent.desktop_engine import is_desktop_engine_task
+            if is_desktop_engine_task(text):
+                self._dispatch_desktop_engine_task(text, source='typed')
+                return True
         if self._attachments.processing and (has_pending_attachments or not text):
             self._provider_error("Eklenen dosyalar hâlâ işleniyor; tamamlanınca tekrar gönder veya iptal et.")
             return False
@@ -9730,25 +10081,14 @@ class Controller(QObject):
                 # instead of short-circuiting into a narrow legacy read-only regex handler.
                 action_intent = None
             elif name in ("package.install", "package.remove"):
-                # If a conversational reference or ambiguous natural phrase cannot be resolved
-                # deterministically, defer cleanly to the unified AI runtime + installed-package tools
-                # instead of failing prematurely at pre-routing.
+                # Never resolve package names synchronously on the GUI thread; defer
+                # multi-word natural-phrase fallback to the async resolution callback.
                 raw_p = action_intent[1] if isinstance(action_intent[1], dict) else {}
                 cand_pkg = str(raw_p.get("package") or "").strip()
                 if not cand_pkg and not self._recent_conversation_package(name):
                     action_intent = None
                 elif cand_pkg and not re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]{0,79}", cand_pkg):
-                    try:
-                        resolved_try, _ = self._resolve_natural_package(name, raw_p)
-                        res_pkg = str(resolved_try.get("package") or "").strip()
-                        if not re.fullmatch(r"[a-z0-9][a-z0-9@._+\-]{0,79}", res_pkg):
-                            action_intent = None
-                        else:
-                            action_intent = (name, resolved_try)
-                    except PolicyError:
-                        # Ambiguous or non-existent candidate: let the agent reason if multiple/conversational
-                        if " " in cand_pkg and len(cand_pkg.split()) >= 3:
-                            action_intent = None
+                    self._defer_package_to_agent = True
         agent_draft = None
         local_command_invalid = False
         local_spoken_override = ''
@@ -10412,6 +10752,20 @@ class Controller(QObject):
             dispatched = self._dispatch_action(action_intent,text)
             if dispatched is not None:
                 return dispatched
+        if not action_intent:
+            from .typo import split_destructive_verb_suggestion
+            _ds = split_destructive_verb_suggestion(text)
+            if _ds:
+                _ds_target, _ds_verb = _ds
+                if _ds_target and 1 <= len(_ds_target.split()) <= 3:
+                    from .actions.catalog import _clean_package_token
+                    _ds_pkg = _clean_package_token(_ds_target)
+                    if _ds_pkg:
+                        if hasattr(self._actions, 'set_package_suggestion'):
+                            self._actions.set_package_suggestion('package.remove', _ds_pkg, _ds_pkg)
+                        self._messages[self._assistant_index]['text'] = f"Şunu mu demek istedin: {_ds_pkg} {_ds_verb}?"
+                        self._completed('completed')
+                        return True
         if update_request and not note and not intent:
             from .system_info import update_suggestion
             info = self._metrics.get('inventory',{}).get('software',{})
@@ -10762,9 +11116,15 @@ class Controller(QObject):
             self._busy or self._agent.busy or self._agent.active or self._actions.busy
             or self._network.busy or self._native_visual_pending or self._vision_sending
             or self._vision_capture or self._opening_request or self._pending_model
+            or self._pkg_resolve_context is not None
             or (hasattr(self, '_runtime') and self._runtime is not None and self._runtime.active)
         )
         self._record('sohbet', f'Aktif yanıt/işlem iptal ediliyor (neden={reason}, ses_oturumu_koru={keep_voice_session}).')
+        if self._pkg_resolve_context is not None:
+            self._cancel_package_resolution(clear_origin=True)
+            if self._busy and self._assistant_index is not None:
+                self._messages[self._assistant_index]['text'] = 'Paket araması iptal edildi.'
+                self._completed('interrupted')
         if self._watch_deferred:
             self._watch_deferred=None;self._watch_yield.stop();self._busy=False
             if self._voice.awaiting_reply:self._voice.reply('',False,voice_turn=True)
@@ -10779,6 +11139,8 @@ class Controller(QObject):
                 self._messages[self._assistant_index]['text'] = 'Ekran karesi isteği iptal edildi.'
                 self._completed('interrupted')
         if self._actions.busy:self._actions.cancel()
+        if hasattr(self, '_desktop_engine') and (self._desktop_engine.busy or self._desktop_engine.running):
+            self._desktop_engine.stop()
         if hasattr(self, "_runtime") and self._runtime is not None and self._runtime.active:
             self._runtime.cancel_turn()
         if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
@@ -10830,6 +11192,7 @@ class Controller(QObject):
     def clearConversation(self):
         if self._busy:
             return
+        self._cancel_package_resolution(clear_origin=True)
         self.stopVideoPlayback('')
         if self._watch_background:
             self._watch_deferred=(None,None);self._busy=True
@@ -12200,6 +12563,16 @@ class Controller(QObject):
                               speak_failure=speak_fail, force_speak=force_voice_reply if not was_cancel_pending else False)
         if hasattr(self, '_op_notifier') and self._op_notifier.pending_chat_count > 0:
             QTimer.singleShot(0, self._flush_pending_operation_notifications)
+        pending_motor = getattr(self, '_desktop_engine_turn_request', None)
+        self._desktop_engine_turn_request = None
+        if pending_motor and status == 'completed' and not was_cancel_pending and self._mode is Mode.ROOT:
+            motor_text, motor_source = pending_motor
+            QTimer.singleShot(
+                0,
+                lambda t=motor_text, s=motor_source: self._dispatch_desktop_engine_task(
+                    t, source=s, add_user_message=False
+                ),
+            )
         if getattr(self, '_pending_memory_thread_reset', False):
             self._pending_memory_thread_reset = False
             self._live_context = []
@@ -12888,6 +13261,229 @@ class Controller(QObject):
                 data['candidate_decisions']=rows
         self._record('araştırma_tanı',json.dumps(dict(request_id=self._turn_id,**data),ensure_ascii=False,separators=(',',':')))
 
+    # --- Masaüstü Motoru (motor/yk/surec.py) ---
+
+    def _can_start_motor_agy(self) -> tuple[bool, str]:
+        acp = getattr(self, 'acp_provider', None)
+        if acp is not None:
+            proc = getattr(acp, 'process', None)
+            running = False
+            if proc is not None and hasattr(proc, 'state'):
+                try:
+                    running = proc.state() != QProcess.ProcessState.NotRunning
+                except Exception:
+                    running = False
+            if running and (self._busy or getattr(acp, 'stage', 'closed') in ('server', 'identity', 'prompt')):
+                return False, 'Birinci Antigravity (agy) süreci şu an meşgul; aynı anda iki model süreci açılmaz.'
+        return True, ''
+
+    @Property(bool, notify=desktopEngineChanged)
+    def desktopEnginePermissionEnabled(self) -> bool:
+        eng = getattr(self, '_desktop_engine', None)
+        return bool(eng is not None and eng.permission_enabled())
+
+    @Property(str, notify=desktopEngineChanged)
+    def desktopEngineBuildState(self) -> str:
+        eng = getattr(self, '_desktop_engine', None)
+        return eng.build_status.state if eng is not None else 'idle'
+
+    @Property(str, notify=desktopEngineChanged)
+    def desktopEngineBuildMessage(self) -> str:
+        eng = getattr(self, '_desktop_engine', None)
+        return eng.build_status.message_tr if eng is not None else ''
+
+    @Property(bool, notify=desktopEngineChanged)
+    def desktopEngineRunning(self) -> bool:
+        eng = getattr(self, '_desktop_engine', None)
+        return bool(eng is not None and eng.running)
+
+    @Property(bool, notify=desktopEngineChanged)
+    def desktopEngineBusy(self) -> bool:
+        eng = getattr(self, '_desktop_engine', None)
+        return bool(eng is not None and eng.busy)
+
+    @Property(str, notify=desktopEngineChanged)
+    def pendingDesktopEngineTask(self) -> str:
+        return str(getattr(self, '_pending_desktop_engine_task', '') or '')
+
+    @Slot(bool)
+    def setDesktopEnginePermission(self, enabled: bool) -> None:
+        eng = getattr(self, '_desktop_engine', None)
+        if eng is None:
+            return
+        eng.set_permission_enabled(bool(enabled))
+        if enabled and not eng.binary_ready():
+            eng.start_build_in_background()
+        self.desktopEngineChanged.emit()
+
+    @Slot()
+    def startDesktopEngineBuild(self) -> None:
+        eng = getattr(self, '_desktop_engine', None)
+        if eng is None:
+            return
+        eng.start_build_in_background()
+        self.desktopEngineChanged.emit()
+
+    @Slot()
+    def stopDesktopEngine(self) -> None:
+        eng = getattr(self, '_desktop_engine', None)
+        if eng is not None:
+            eng.stop()
+        self.desktopEngineChanged.emit()
+
+    @Slot()
+    def dismissDesktopEngineOffer(self) -> None:
+        if self._pending_desktop_engine_task:
+            self._pending_desktop_engine_task = ''
+            self.desktopEngineChanged.emit()
+
+    def _bind_desktop_engine(self) -> None:
+        """MK v1'i ajan hizmetine bağlar; ajan hizmeti kurulduktan SONRA çağrılmalıdır."""
+        self._agent.on_desktop_task_requested = self._on_mcp_desktop_task_requested
+        self._agent.desktop_engine_ready = lambda: (
+            self._desktop_engine.permission_enabled() and self._desktop_engine.binary_ready()
+        )
+
+    def _on_mcp_desktop_task_requested(self, *, conversation_id: str = '', turn_id: str = '', user_query: str = '') -> None:
+        if self._mode is not Mode.ROOT:
+            return
+        if conversation_id and conversation_id != self._conversation_id:
+            return
+        if turn_id and self._turn_id and turn_id != self._turn_id:
+            return
+        # Güvenlik: dış araçtan gelen argüman yerine her zaman kullanıcının bu turdaki ham metni kullanılır.
+        raw_user_text = str(getattr(self, '_turn_query', '') or '').strip()
+        if not raw_user_text:
+            return
+        if getattr(self, '_desktop_engine_turn_request', None) is not None:
+            return
+        source = 'voice' if getattr(self, '_turn_is_voice', False) else 'typed'
+        self._desktop_engine_turn_request = (raw_user_text, source)
+
+    @Slot()
+    def enableDesktopEngineAndRetry(self) -> None:
+        eng = getattr(self, '_desktop_engine', None)
+        task_text = str(getattr(self, '_pending_desktop_engine_task', '') or '').strip()
+        task_source = str(getattr(self, '_pending_desktop_engine_source', 'typed') or 'typed')
+        self._pending_desktop_engine_task = ''
+        if eng is None:
+            return
+        eng.set_permission_enabled(True)
+        if not eng.binary_ready():
+            eng.start_build_in_background()
+        self.desktopEngineChanged.emit()
+        if task_text and self._mode is Mode.ROOT:
+            self._dispatch_desktop_engine_task(task_text, source=task_source)
+
+    @Slot()
+    def suggestInstallCargo(self) -> None:
+        if hasattr(self, '_packages'):
+            self.sendMessage('cargo paketini kur')
+
+    def _dispatch_desktop_engine_task(
+        self,
+        user_text: str,
+        *,
+        source: str = 'typed',
+        display_user_text: str | None = None,
+        add_user_message: bool = True,
+    ) -> None:
+        eng = getattr(self, '_desktop_engine', None)
+        if eng is None:
+            return
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        shown_text = user_text if display_user_text is None else display_user_text
+        if self._mode is not Mode.ROOT:
+            self._append_local_assistant_reply(
+                'Öneri modunda MK v1 çalıştırılmaz. Tam Yetki moduna geçebilirsin.',
+                user_text=shown_text,
+            )
+            return
+        if not eng.permission_enabled():
+            self._pending_desktop_engine_task = user_text
+            self._pending_desktop_engine_source = source
+            if add_user_message:
+                self._messages.append({'role': 'user', 'text': shown_text, 'time': stamp, 'status': '', 'source': source})
+            self._messages.append({
+                'role': 'assistant',
+                'text': (
+                    'Bu iş için masaüstü kontrolü gerekiyor, ancak "Masaüstü kontrolü" izni kapalı. '
+                    'Yukarıdaki/alttaki tek düğmeyle izni açıp görevi çalıştırabilirsin.'
+                ),
+                'time': stamp,
+                'status': '',
+                'source': source,
+                'images': [],
+                'sources': [],
+                'showSources': False,
+            })
+            self.messagesChanged.emit()
+            self.desktopEngineChanged.emit()
+            return
+        if not eng.binary_ready():
+            eng.start_build_in_background()
+            self._append_local_assistant_reply(
+                eng.build_status.message_tr
+                or 'MK v1 henüz hazır değil (derleniyor). Bu arada eski KDE portal yolu kullanılabilir.',
+                user_text=shown_text,
+            )
+            self.desktopEngineChanged.emit()
+            return
+        self._pending_desktop_engine_task = ''
+        if add_user_message:
+            self._messages.append({'role': 'user', 'text': shown_text, 'time': stamp, 'status': '', 'source': source})
+        self._desktop_engine_bubble = {
+            'role': 'assistant',
+            'text': 'Masaüstü görevi çalışıyor…',
+            'time': stamp,
+            'status': 'streaming',
+            'source': source,
+            'images': [],
+            'sources': [],
+            'showSources': False,
+        }
+        self._messages.append(self._desktop_engine_bubble)
+        self.messagesChanged.emit()
+        self._record('masaustu_motoru', f'desktop.run_task başlatıldı: {user_text[:120]}')
+
+        def _run() -> None:
+            result = eng.run_task(user_text)
+            self._desktopEngineDone.emit(result, user_text)
+
+        threading.Thread(target=_run, name='yaver-motor-task', daemon=True).start()
+        self.desktopEngineChanged.emit()
+
+    @Slot(object, str)
+    def _on_desktop_engine_done(self, result: object, _user_text: str) -> None:
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        reply = str(getattr(result, 'reply_tr', '') or 'Masaüstü görevi tamamlandı.')
+        duration_s = float(getattr(result, 'duration_s', 0.0) or 0.0)
+        steps = list(getattr(result, 'steps', []) or [])
+        status_code = str(getattr(result, 'status', '') or '')
+        summary = f"{reply}\n\nSüre: {duration_s:.1f} sn"
+        if steps:
+            step_lines = '\n'.join(f'- {s}' for s in steps[:50])
+            summary += f"\n\n<details><summary>Yapılan adımlar ({len(steps)})</summary>\n\n{step_lines}\n</details>"
+        # Bekleme satırı sonuca dönüşür; sohbet bu arada değiştiyse sonuç başka sohbete yazılmaz.
+        bubble, self._desktop_engine_bubble = getattr(self, '_desktop_engine_bubble', None), None
+        place = next((i for i, m in enumerate(self._messages) if m is bubble), None) if bubble is not None else len(self._messages)
+        if place is not None:
+            self._messages[place:place + 1] = [{
+            'role': 'assistant',
+            'text': summary,
+            'time': stamp,
+            'status': 'done' if status_code == 'bitti' else '',
+            'source': 'typed',
+            'images': [],
+            'sources': [],
+            'showSources': False,
+            'details': steps,
+            'durationSeconds': duration_s,
+            }]
+        self._record('masaustu_motoru', f'desktop.run_task bitti ({status_code}, {duration_s:.1f} sn, {len(steps)} adım).')
+        self.messagesChanged.emit()
+        self.desktopEngineChanged.emit()
+
     @Slot()
     def _schedule_heap_trim(self, delay_ms: int = 250) -> None:
         sched = getattr(self, '_heap_trim', None)
@@ -12914,6 +13510,9 @@ class Controller(QObject):
         self._network.budget.close()
         self._network.serperBudget.close()
         if self._closed: return
+        self._cancel_package_resolution(clear_origin=True)
+        if hasattr(self, '_desktop_engine'):
+            self._desktop_engine.close('Yaver kapatıldı.')
         self.stopVideoPlayback('')
         self._stop_screen_watch()
         if hasattr(self, '_agent') and getattr(self._agent, 'desktop_backend', None) is not None:

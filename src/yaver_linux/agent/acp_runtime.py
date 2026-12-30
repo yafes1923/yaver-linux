@@ -374,6 +374,9 @@ class AntigravityAcpRuntime(YaverToolRuntime):
             "kullanıcının çalışma alanındaki tüm dosya okuma, yama (`files_patch_text`), yazma (`files_write_text`) "
             "ve sistem/araştırma işlemleri için YALNIZCA `yaver_core` MCP araçlarını kullan."
         )
+        from .desktop_engine import DESKTOP_ENGINE_READY_GUIDANCE_TR, desktop_engine_ready
+        if request.mode is Mode.ROOT and desktop_engine_ready(self._agent):
+            dev_instr += "\n" + DESKTOP_ENGINE_READY_GUIDANCE_TR
         turn_ctx_parts: list[str] = []
         from .response_format import build_response_format_directive
         fmt_dir = build_response_format_directive(request.raw_user_query or request.user_text)
@@ -420,6 +423,9 @@ class OpenAIApiRuntime(YaverToolRuntime):
         instructions = build_base_instructions() + "\n" + _DEFERRED_GUIDANCE
         stable_request = replace(request, developer_context="", allow_hosted_web_search=False)
         developer = build_developer_instructions(stable_request).replace("`dynamicTools`", "Yaver araçları")
+        from .desktop_engine import DESKTOP_ENGINE_READY_GUIDANCE_TR, desktop_engine_ready
+        if request.mode is Mode.ROOT and desktop_engine_ready(self._agent):
+            developer += "\n" + DESKTOP_ENGINE_READY_GUIDANCE_TR
         turn_ctx_parts: list[str] = []
         from .response_format import build_response_format_directive
         fmt_dir = build_response_format_directive(request.raw_user_query or request.user_text)
