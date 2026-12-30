@@ -597,6 +597,7 @@ class Controller(QObject):
         if hasattr(gui_app, 'focusWindowChanged'):
             gui_app.focusWindowChanged.connect(self._own_focus_changed)
         self._agent.bind_controller(self)
+        self._packages.ban_check = self._package_review_ban_check
         from .providers.model_discovery import ModelDiscoveryService
         self._model_discovery = ModelDiscoveryService(
             runtime / "model-discovery-cache.json",
@@ -2744,12 +2745,27 @@ class Controller(QObject):
         distro_label = res['distro']['pretty_name'] if family == 'debian' else f"{res['distro']['pretty_name']} / Arch"
         raise PackageNotInOfficialRepos(f"'{pkg_raw}' için resmî {distro_label} depolarında uyumlu paket bulunamadı.{fp_note}")
 
-    def _owner_ban_on(self, action, params):
-        """("" | "ask" | "hard") for a package request that does not go through the model: a ban puts the plan on a card first."""
+    def _owner_ban_check(self, action, params, *, only_hard=False):
+        """(("" | "ask" | "hard"), reason) for a package request outside the model."""
         capability = {'package.install': 'packages.prepare_install', 'aur.install': 'packages.prepare_install', 'flatpak.install': 'packages.prepare_install',
                       'package.remove': 'packages.prepare_uninstall', 'flatpak.remove': 'packages.prepare_uninstall'}.get(action, 'packages.prepare_system_update')
         return self._agent.auth_engine.owner_ban(capability, {'package': params.get('package') or params.get('ref') or ''},
-                                                 conversation_id=self._conversation_id)[0]
+                                                 conversation_id=self._conversation_id, only_hard=only_hard)
+
+    def _owner_ban_on(self, action, params):
+        """("" | "ask" | "hard") for a package request that does not go through the model: a ban puts the plan on a card first."""
+        return self._owner_ban_check(action, params)[0]
+
+    def _package_review_ban_check(self, review):
+        op = str((review or {}).get('operation') or '')
+        provider = str((review or {}).get('provider') or 'pacman')
+        pkg = str((review or {}).get('package') or '')
+        action = {
+            ('install', 'aur'): 'aur.install', ('install', 'flatpak'): 'flatpak.install',
+            ('remove', 'flatpak'): 'flatpak.remove', ('update', 'flatpak'): 'flatpak.upgrade',
+            ('install', 'pacman'): 'package.install', ('remove', 'pacman'): 'package.remove',
+        }.get((op, provider), 'system.update')
+        return self._owner_ban_check(action, {'package': pkg, 'ref': pkg}, only_hard=True)
 
     def _cancel_package_resolution(self, *, clear_origin: bool = False) -> bool:
         cancel = getattr(self, '_pkg_resolve_cancel', None)
@@ -2850,6 +2866,10 @@ class Controller(QObject):
         from .actions.catalog import parameters
         action, raw = intent
         params = parameters(action, resolved_raw)
+        _pkg_ban, ban_why = self._owner_ban_check(action, params)  # sahibinin yasağı varsa plan önce kartta sorulur
+        if _pkg_ban == 'hard':
+            raise PolicyError(ban_why)
+        _pkg_ban = _pkg_ban or self._owner_ban_check(action, raw if isinstance(raw, dict) else {})[0]
         if resolution_note and self._assistant_index is not None and 0 <= self._assistant_index < len(self._messages):
             self._messages[self._assistant_index]['text'] = resolution_note + '\nPaket kaynağı, bağımlılıklar ve değişiklikler denetleniyor…'
             self.messagesChanged.emit()
@@ -2867,7 +2887,6 @@ class Controller(QObject):
             _pkg_tainted = bool(self._agent.auth_engine.conversation_taint(self._conversation_id))
         except Exception:
             _pkg_tainted = False
-        _pkg_ban = self._owner_ban_on(action, params)  # sahibinin yasağı varsa plan önce kartta sorulur
         _exact_pkg = not _pkg_ban and bool(action == 'system.update' or (not resolution_note and raw.get('package') == params.get('package')))
         _pkg_source = 'tainted' if _pkg_tainted else 'user'
         if hasattr(self._packages, 'set_next_request_context'):
@@ -2893,6 +2912,9 @@ class Controller(QObject):
 
     def _prepare_package(self, intent):
         action, raw = intent
+        pre_ban_kind, pre_ban_why = self._owner_ban_check(action, raw if isinstance(raw, dict) else {})
+        if pre_ban_kind == 'hard':
+            raise PolicyError(pre_ban_why)
         resolved_raw, resolution_note = self._resolve_natural_package(action, raw)
         return self._prepare_package_resolved(intent, resolved_raw, resolution_note)
 
@@ -9333,6 +9355,14 @@ class Controller(QObject):
                 self._messages[self._assistant_index]['text'] = f"Şunu mu demek istedin: {_t_sugg}?"
                 self._completed('completed')
                 return True
+        ban_fn = getattr(self, '_owner_ban_check', None)
+        if callable(ban_fn):
+            ban_kind, ban_why = ban_fn(action_intent[0], action_intent[1] if isinstance(action_intent[1], dict) else {}, only_hard=True)
+            if ban_kind == 'hard':  # sahibinin kesin yasağı yapay zekâ araştırmasına devredilmez
+                self._package_origin = None
+                self._messages[self._assistant_index]['text'] = ban_why
+                self._completed('failed')
+                return True
         if defer_to_agent and isinstance(exc, PolicyError):
             cand_pkg = str((action_intent[1] or {}).get('package') or '').strip()
             if ' ' in cand_pkg and len(cand_pkg.split()) >= 3:
@@ -9451,6 +9481,10 @@ class Controller(QObject):
             if action_intent[0] in ('package.install', 'package.remove'):
                 defer_to_agent = bool(getattr(self, '_defer_package_to_agent', False))
                 self._defer_package_to_agent = False
+                ban_fn = getattr(self, '_owner_ban_check', None)
+                raw_params = action_intent[1] if isinstance(action_intent[1], dict) else {}
+                if callable(ban_fn) and (ban := ban_fn(action_intent[0], raw_params, only_hard=True))[0] == 'hard':
+                    return self._handle_package_prepare_error(action_intent, text, PolicyError(ban[1]))  # depo araması başlamadan
                 self.messagesChanged.emit()
                 self._start_package_resolution(action_intent, text, defer_to_agent=defer_to_agent)
                 return True

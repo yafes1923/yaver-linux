@@ -30,6 +30,7 @@ class PackageService(QObject):
         self.worker.result.connect(self._preview)
         self.worker.failed.connect(self._error)
         self.presence=presence or foreground_session
+        self.ban_check=None
         self._mode=Mode.ADVICE
         self._review={};self._meta={};self._digest='';self._issued=0;self._state='';self._output='';self._busy=False;self._percent=0
         self._backup_failed=False;self._committing=False;self._final=False;self._generation=0
@@ -422,6 +423,9 @@ class PackageService(QObject):
             if not self.presence():raise PolicyError('İşlem onayı etkin yerel Yaver penceresinde verilmeli.')
             if approval_digest!=self._digest:raise PolicyError('İşlem planı değişti. Devam etmek için yeni listeyi inceleyip yeniden onaylayın.')
             if time.time()-self._issued>120:raise PolicyError('Paket planının süresi doldu. Devam etmek için yeniden kontrol edin.')
+            if callable(self.ban_check):
+                ban_kind,ban_why=self.ban_check(self._review)
+                if ban_kind=='hard':raise PolicyError(ban_why)
             if backup_override and requires_snapshot(self._review):
                 raise PolicyError('Sistem güncellemesinde doğrulanmış snapshot zorunludur.')
             if backup_override and not self._backup_failed:raise PolicyError('Yedek istisnası için önce başarısız yedek sonucunu incele.')
