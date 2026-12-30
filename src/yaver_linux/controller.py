@@ -8185,6 +8185,13 @@ class Controller(QObject):
             self._provider_error('Yetkili yardımcıları güncellemek için önce Root moduna geç.')
             return
         from .actions.native_alpm import YAVER_HELPER_PACKAGE, helper_repository_status
+        ban_fn = getattr(self, '_owner_ban_check', None)
+        ban_kind, ban_why = ban_fn('package.install', {'package': YAVER_HELPER_PACKAGE}) if callable(ban_fn) else ('', '')
+        if ban_kind == 'hard':
+            self._record('paket', f'Yetkili yardımcı güncellemesi kullanıcı yasağı nedeniyle durduruldu: {ban_why[:200]}')
+            self._provider_error(ban_why)
+            self.stateChanged.emit()
+            return
         st = helper_repository_status()
         if not st.get('ready'):
             legacy = st.get('legacy_jarvis_helpers') or []
@@ -8204,6 +8211,14 @@ class Controller(QObject):
     def requestSystemUpdatePreview(self):
         """Open Yaver's approved full-system update preview (`pacman -Syu`, never partial Arch upgrades)."""
         if self._packages.busy:
+            return
+        ban_fn = getattr(self, '_owner_ban_check', None)
+        ban_kind, ban_why = ban_fn('system.update', {}) if callable(ban_fn) else ('', '')
+        if ban_kind == 'hard':
+            self._record('paket', f'Sistem güncelleme önizlemesi kullanıcı yasağı nedeniyle durduruldu: {ban_why[:200]}')
+            if callable(getattr(self, '_provider_error', None)):
+                self._provider_error(ban_why)
+            self.stateChanged.emit()
             return
         # A button labelled "preview" stops at the preview in every mode: the full update reaches Polkit only after
         # the owner approves the shown plan on the card (a chat request in Root mode keeps its own direct route).
