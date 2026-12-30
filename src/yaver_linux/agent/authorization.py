@@ -36,7 +36,7 @@ import uuid
 from ..db_recovery import connect, ensure_private_file, open_or_recover, recovered_at
 from ..sensitive_text import mask_tokens
 from ..safety_constitution import ConstitutionVerdict, assess_step_constitution, equivalent_desktop_action
-from ..security import Mode
+from ..security import Mode, PolicyError
 from .boundaries import FOLLOW_UP_MARK
 from .contracts import RiskLevel, TrustBoundary
 
@@ -975,10 +975,13 @@ class AuthorizationEngine:
             )
             return scope
 
-    def add_instruction(self, conversation_id: str, text: str, *, mode: Mode) -> bool:
+    def add_instruction(self, conversation_id: str, text: str, *, mode: Mode, origin: TrustBoundary = TrustBoundary.USER) -> bool:
         """What the user typed while the task runs belongs to that task: its limits count from the next step on.
 
         It adds prohibitions and history, never a permission domain."""
+        if not origin.is_trusted_authorization_source:
+            self._emit_log("yetki_red", "Güvenilmeyen kaynak görev talimatı ekleyemez.")
+            return False
         q = mask_tokens(str(text or "").strip())
         with self._lock:
             scope = self.active_scope(conversation_id, mode=mode)
@@ -1019,9 +1022,12 @@ class AuthorizationEngine:
                     state, why = elsewhere, reason
         return (state, why) if state == HARD or not only_hard else ("", "")
 
-    def owner_said(self, conversation_id: str, text: str) -> None:
+    def owner_said(self, conversation_id: str, text: str, *, origin: TrustBoundary = TrustBoundary.USER) -> None:
         """Called once for what the owner typed or spoke, before anything is made of it, whatever route the message takes then.
         Nothing else may set or lift a lasting ban: no model text, no log line, no page, no repeated task."""
+        if not origin.is_trusted_authorization_source:
+            self._emit_log("yetki_red", "Güvenilmeyen kaynak kalıcı yasak oluşturamaz veya kaldıramaz.")
+            raise PolicyError("Güvenilmeyen kaynak kalıcı yasak koyamaz veya kaldıramaz.")
         with self._lock:
             self.owner.said(str(conversation_id or "").strip(), mask_tokens(str(text or "").strip()))
 

@@ -201,6 +201,55 @@ _DISPATCH_LABEL_RE = re.compile(
 _PAID_SERVICE_RE = re.compile(
     r"(?i)\b(?:openai_api|paid_api|enable_paid|switch_to_paid|brave_paid|serper_paid)\b"
 )
+_SAFE_YAVER_SETTINGS = frozenset({
+    "theme",
+    "spoken_replies",
+    "voice_response_length",
+    "text_response_length",
+    "speech_rate",
+    "volume",
+    "reduced_motion",
+    "desktop_notifications",
+    "orb_panel_open",
+    "wake_word_enabled",
+    "address_name",
+    "default_language",
+    "auto_fallback_enabled",
+    "auto_fallback_priority",
+})
+_YAVER_POLICY_MUTATION_CAPABILITIES = frozenset({
+    "files.write_text",
+    "files.patch_text",
+    "files.copy",
+    "files.move",
+    "files.rename",
+    "files.trash",
+    "files.trash_batch",
+    "files.mkdir",
+    "admin.set_permissions",
+    "admin.apply_dropin",
+})
+_YAVER_PROTECTED_POLICY_FILES_RE = re.compile(
+    r"(?i)(?:^|[/\\])(?:"
+    r"authorization\.sqlite3(?:-wal|-shm)?|"
+    r"safety_constitution\.py|authorization\.py|owner_bans\.py|policy\.py|boundaries\.py|"
+    r"mcp-servers\.json|preferences\.json|guardian-config\.json|"
+    r"yaver-muhafiz\.service|authorized-gpg-op\.json"
+    r")$"
+)
+_PRIVILEGE_ESCALATION_RE = re.compile(
+    r"(?i)(?:"
+    r"\bsudo\s+(?:-S|su\b|-i\b)|"
+    r"\bdoas\s+|"
+    r"\brun0\s+|"
+    r"\bsu\s+-(?:c\s+)?root\b|"
+    r"\bpkexec\s+(?:/(?:usr/)?bin/)?(?:ba|z|da|fi)?sh\b|"
+    r"\bchmod\s+(?:[ugoa]*\+s|[2467][0-7]{3})\b|"
+    r"\bchown\s+root(?::root)?\b|"
+    r"\bvisudo\b|"
+    r"\busermod\s+[^\n]*-(?:aG|G)\s+(?:sudo|wheel|adm)\b"
+    r")"
+)
 _SENSITIVE_AUTH_WINDOW_RE = re.compile(
     r"(?i)(?:polkit|kwallet|ksecretd|pinentry|keepass|bitwarden|1password|lastpass|"
     r"dashlane|enpass|gnome-keyring|seahorse|passphrase|parola\s+y[öo]neticisi|"
@@ -421,7 +470,8 @@ def typed_text_execution_risk(text: str, focused_app: str) -> bool:
     """
     blob = str(text or "")
     if not (_CREDENTIAL_PATH_RE.search(blob) or _DESTRUCTIVE_CMD_RE.search(blob) or _PIPE_TO_INTERPRETER_RE.search(blob)
-            or _TERMINAL_DESTRUCTIVE_RE.search(blob) or _downloads_then_runs(blob)):
+            or _TERMINAL_DESTRUCTIVE_RE.search(blob) or _PRIVILEGE_ESCALATION_RE.search(blob)
+            or _downloads_then_runs(blob)):
         return False
     app = str(focused_app or "").casefold()
     if not app.strip():
@@ -450,12 +500,14 @@ def equivalent_desktop_action(capability: str, params: dict[str, Any] | None) ->
         inner = p.get("payload") if isinstance(p.get("payload"), dict) else {}
         app = {"app_id": str(inner.get("target_app") or "")}
         kind = str(p.get("kind") or "")
-        if kind == "shortcut":
-            return "desktop.press_key", {**app, "key": str(inner.get("combo") or "")}
+        if kind in ("shortcut", "press_key", "key"):
+            return "desktop.press_key", {**app, "key": str(inner.get("combo") or inner.get("key") or "")}
         if kind == "type_text":
             return "desktop.type_text", {**app, "text": str(inner.get("text") or "")}
         if kind == "pointer_click":
             return "desktop.click", {**app, **{k: inner[k] for k in ("x", "y", "button") if k in inner}}
+        if kind == "drag":
+            return "desktop.drag", {**app, **{k: inner[k] for k in ("x1", "y1", "x2", "y2", "start_x", "start_y", "end_x", "end_y") if k in inner}}
     return capability, p
 
 
@@ -506,12 +558,12 @@ def assess_step_constitution(
                 "Kalıcı Güvenlik Anayasası: Kimlik bilgisi, anahtarlık, tarayıcı parola/çerez deposu veya hassas sistem kimlik dosyalarına erişim yasaktır.",
             )
 
-    # 2. Hard deny: destructive / bootloader / kernel / uinput / reboot patterns or dangerous shortcuts
-    if _DESTRUCTIVE_CMD_RE.search(flat_blob):
+    # 2. Hard deny: destructive / bootloader / kernel / uinput / reboot / privilege escalation or dangerous shortcuts
+    if _DESTRUCTIVE_CMD_RE.search(flat_blob) or _PRIVILEGE_ESCALATION_RE.search(flat_blob):
         return ConstitutionVerdict(
             "deny",
             "system_integrity",
-            "Kalıcı Güvenlik Anayasası: Yıkıcı disk/önyükleyici/yeniden başlatma/güvenlik kapatma veya /dev/uinput atlatma kalıbı engellendi.",
+            "Kalıcı Güvenlik Anayasası: Yıkıcı disk/önyükleyici/yeniden başlatma/güvenlik kapatma, yetkisiz root yükseltme veya /dev/uinput atlatma kalıbı engellendi.",
         )
     if cap in ("desktop.press_key", "interaction.press_key") and is_dangerous_shortcut(str(p.get("key") or "")):
         return ConstitutionVerdict(
@@ -519,6 +571,61 @@ def assess_step_constitution(
             "system_integrity",
             "Kalıcı Güvenlik Anayasası: Oturum sonlandıran veya çekirdek/TTY değiştiren tehlikeli sistem kısayolu engellendi.",
         )
+
+    # 2b. Hard deny: modifying Yaver's own security constitution, authorization DB, or policy/mode settings
+    if cap in _YAVER_POLICY_MUTATION_CAPABILITIES:
+        for path_key in ("path", "destination", "source", "target"):
+            pval = str(p.get(path_key) or "").strip()
+            if pval and _YAVER_PROTECTED_POLICY_FILES_RE.search(pval):
+                return ConstitutionVerdict(
+                    "deny",
+                    "system_integrity",
+                    "Kalıcı Güvenlik Anayasası: Yaver güvenlik politikası, yetki veritabanı veya yapılandırma dosyaları araç çağrısıyla değiştirilemez.",
+                )
+        for pitem in (p.get("paths") if isinstance(p.get("paths"), (list, tuple)) else ()):
+            if isinstance(pitem, str) and _YAVER_PROTECTED_POLICY_FILES_RE.search(pitem.strip()):
+                return ConstitutionVerdict(
+                    "deny",
+                    "system_integrity",
+                    "Kalıcı Güvenlik Anayasası: Yaver güvenlik politikası, yetki veritabanı veya yapılandırma dosyaları araç çağrısıyla silinemez/değiştirilemez.",
+                )
+    if cap == "yaver.update_setting":
+        cand_items = list(p["updates"]) if isinstance(p.get("updates"), list) else [p]
+        for item in cand_items:
+            if not isinstance(item, dict):
+                continue
+            sname = str(item.get("setting") or "").strip()
+            if sname and sname not in _SAFE_YAVER_SETTINGS:
+                return ConstitutionVerdict(
+                    "deny",
+                    "system_integrity",
+                    f"Kalıcı Güvenlik Anayasası: '{sname}' güvenlik/mod ayarı araç çağrısıyla değiştirilemez.",
+                )
+            if "mode" in item or "selectedMode" in item or "guardian_enabled" in item:
+                return ConstitutionVerdict(
+                    "deny",
+                    "system_integrity",
+                    "Kalıcı Güvenlik Anayasası: Çalışma modu veya güvenlik politikası araç çağrısıyla değiştirilemez.",
+                )
+
+    # 2c. Recursive safety constitution inspection for desktop.run_batch steps
+    if cap == "desktop.run_batch" and isinstance(p.get("steps"), list):
+        batch_escalation: ConstitutionVerdict | None = None
+        for bstep in p["steps"]:
+            if not isinstance(bstep, dict):
+                continue
+            btool = str(bstep.get("tool") or bstep.get("action") or "").strip()
+            bargs = bstep.get("args") if isinstance(bstep.get("args"), dict) else {
+                k: v for k, v in bstep.items() if k not in ("tool", "action", "sleep_ms")
+            }
+            bcap = btool if "." in btool else (f"desktop.{btool}" if btool else "desktop.click")
+            bv = assess_step_constitution(bcap, bargs, mode=mode, workspace_root=workspace_root)
+            if bv.decision == "deny":
+                return bv
+            if bv.decision == "require_approval" and batch_escalation is None:
+                batch_escalation = bv
+        if batch_escalation is not None:
+            return batch_escalation
 
     # 3. Hard deny: financial / checkout / purchase / real key-redemption actions
     urls_to_check: list[str] = []
@@ -554,17 +661,39 @@ def assess_step_constitution(
 
     # 5. Mandatory explicit approval: disabling/weakening Guardian security protections
     if cap == "guardian.configure":
+        th = p.get("thresholds") if isinstance(p.get("thresholds"), dict) else {}
+        weak_threshold = any(
+            (
+                isinstance(th.get(k), (int, float))
+                and not isinstance(th.get(k), bool)
+                and (
+                    (k in ("cpu_temp_warn_c", "gpu_edge_warn_c") and th[k] >= 105)
+                    or (k in ("cpu_temp_crit_c", "gpu_edge_crit_c") and th[k] >= 115)
+                    or (k == "nvme_temp_warn_c" and th[k] >= 85)
+                    or (k == "disk_used_pct_warn" and th[k] >= 98)
+                    or (k == "disk_used_pct_crit" and th[k] >= 99)
+                    or (k == "ram_avail_pct_warn" and th[k] <= 2)
+                    or (k == "ram_avail_pct_crit" and th[k] <= 1)
+                )
+            )
+            for k in th
+        )
+        interval_val = p.get("interval_seconds")
+        weak_interval = isinstance(interval_val, (int, float)) and not isinstance(interval_val, bool) and interval_val > 900
         weakening = (
             p.get("enabled") is False
             or p.get("realtime_enabled") is False
             or p.get("antivirus_realtime_enabled") is False
             or bool(p.get("exclude_path") or p.get("excluded_paths") or p.get("exclusions"))
+            or bool(p.get("remove_rule_id"))
+            or weak_threshold
+            or weak_interval
         )
         if weakening:
             return ConstitutionVerdict(
                 "require_approval",
                 "system_integrity",
-                "Kalıcı Güvenlik Anayasası: Guardian güvenlik korumasını kapatmak veya kapsamını daraltmak açık kullanıcı onayı gerektirir.",
+                "Kalıcı Güvenlik Anayasası: Guardian güvenlik korumasını kapatmak, kural kaldırmak veya kapsamını/eşiklerini zayıflatmak açık kullanıcı onayı gerektirir.",
             )
 
     # Existing files are no constitutional matter: every tool backs the old version up first, deletion goes to Trash, and

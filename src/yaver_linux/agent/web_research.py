@@ -966,6 +966,7 @@ class WebResearchToolService:
                         "allow_retail": {"type": "boolean", "description": "Alışveriş, ürün veya fiyat sorgularında mağaza sonuçlarını dahil et."},
                         "extra_queries": {"type": "array", "items": {"type": "string"}, "description": "İsteğe bağlı en fazla 2 ek sorgu (RRF ile birleştirilir)."},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.web_search(
                     p["query"],
@@ -1003,6 +1004,7 @@ class WebResearchToolService:
                             "description": "İsteğe bağlı: zaten okunan/bulunan kamusal kaynak sayfalarından og:image çıkarılacak URL listesi.",
                         },
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.web_search_images(
                     p["query"],
@@ -1031,6 +1033,7 @@ class WebResearchToolService:
                         "prefer_turkish": {"type": "boolean", "description": "Türkçe videoları önceliklendir (varsayılan true)."},
                         "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.web_search_videos(
                     p["query"],
@@ -1059,6 +1062,7 @@ class WebResearchToolService:
                         "topic": {"type": "string", "description": "Videoda aranacak belirli konu veya bölüm (isteğe bağlı)."},
                         "max_chars": {"type": "integer", "minimum": 500, "maximum": 9000},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.web_inspect_video_transcript(
                     p["url"],
@@ -1083,6 +1087,7 @@ class WebResearchToolService:
                         "url": {"type": "string"},
                         "max_chars": {"type": "integer", "minimum": 500, "maximum": 9000},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.web_read_page(
                     p["url"],
@@ -1107,6 +1112,7 @@ class WebResearchToolService:
                         "max_chars_per_page": {"type": "integer", "minimum": 400, "maximum": 4000},
                         "deadline_seconds": {"type": "number", "minimum": 3, "maximum": 30},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.web_read_pages(
                     p["urls"],
@@ -1131,6 +1137,7 @@ class WebResearchToolService:
                         "project": {"type": "string"},
                         "include_local": {"type": "boolean"},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.research_software_release(
                     p["project"],
@@ -1166,6 +1173,7 @@ class WebResearchToolService:
                                     "new_version": {"type": "string"},
                                     "upstream_url": {"type": "string"},
                                 },
+                                "additionalProperties": False,
                             },
                         },
                         "package": {"type": "string"},
@@ -1173,6 +1181,7 @@ class WebResearchToolService:
                         "new_version": {"type": "string"},
                         "upstream_url": {"type": "string"},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.research_package_release_notes(
                     packages=p.get("packages"),
@@ -1197,6 +1206,7 @@ class WebResearchToolService:
                     "properties": {
                         "limit": {"type": "integer", "minimum": 1, "maximum": 20},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.research_evidence_inspect(limit=int(p.get("limit", 10))),
             )
@@ -1222,6 +1232,7 @@ class WebResearchToolService:
                         },
                         "limit": {"type": "integer", "minimum": 4, "maximum": 20},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.research_ai_benchmarks(
                     query=str(p.get("query") or "coding benchmarks"),
@@ -1247,6 +1258,7 @@ class WebResearchToolService:
                         },
                         "max_items": {"type": "integer", "minimum": 1, "maximum": 15},
                     },
+                    "additionalProperties": False,
                 },
                 handler=lambda p, ctx, h: self.research_news_digest(
                     topic=str(p.get("topic") or "gündem"),

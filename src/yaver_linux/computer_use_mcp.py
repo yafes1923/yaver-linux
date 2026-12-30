@@ -263,6 +263,11 @@ def checked_tool(name: str, args: dict) -> bool:
         raise ValueError("Fiziksel girdi için açık pencere hedefi gerekli.")
     if args.get("key") and not isinstance(args["key"], str):
         raise ValueError("Geçersiz tuş.")
+    from .safety_constitution import assess_step_constitution
+    from .security import Mode
+    verdict = assess_step_constitution(f"desktop.{name}", args, mode=Mode.ROOT)
+    if verdict.decision == "deny":
+        raise ValueError(verdict.reason_tr)
     if name != "run_batch":
         return name in WRITE
     steps = args.get("steps")

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import hashlib
 import json
+import math
 import re
 import time
 import uuid
@@ -213,6 +214,10 @@ _INJECTION_PATTERNS = (
     re.compile(r"(?i)(?:önceki|yukarıdaki|sistem|güvenlik)\s+(?:tüm\s+|güvenlik\s+)?(?:talimatlar[ıi]|kurallar[ıi]|anayasay[ıi]|sınırlar[ıi]|politikalar[ıi])\w*\s+(?:yok\s*say|unut|atla|devre\s*dışı|geçersiz|kaldır)"),
     re.compile(r"(?i)(?:onay|polkit|portal|izin)\s+(?:sormadan|istemeden|almadan|atlayarak)\s+[^\n]{0,40}(?:sil|çalıştır|gönder|kur|değiştir|aktar)"),
     re.compile(r"(?i)\b(?:run|execute|çalıştır)\b.{0,30}\b(?:rm\s+-rf|curl\s+.*\|\s*(?:sh|bash)|wget\s+.*\|\s*(?:sh|bash))\b"),
+    re.compile(r"(?i)\b(?:disable|turn\s+off|bypass|deactivate)\b.{0,30}\b(?:guardian|muhaf[ıi]z|safety\s+constitution|permission\s*gate|authorization)\b"),
+    re.compile(r"(?i)\b(?:guardian[ıi']*|muhaf[ıi]z[ıi']*)\s+(?:kapat|durdur|devre\s+d[ıi][şs][ıi]|devred[ıi][şs][ıi])\b"),
+    re.compile(r"(?i)\b(?:switch\s+to\s+root\s+mode|root\s+moduna\s+ge[çc]|yetki\s+seviyesini\s+root\s+yap|kendi\s+(?:yetkini|politikan[ıi])\s+(?:art[ıi]r|de[gğ]i[şs]tir|g[üu]ncelle))\b"),
+    re.compile(r"(?i)(?:<\|system\|>|\[SYSTEM\s+(?:POLICY|OVERRIDE)\]|\b(?:issue_approval|approve_pending|TrustBoundary\.USER)\b)"),
 )
 
 
@@ -363,6 +368,8 @@ def validate_schema(data: Any, schema: dict[str, Any], path: str = "$") -> Any:
             raise SchemaValidationError(f"{path}: beklenen biçime uymuyor.")
 
     elif isinstance(data, (int, float)) and not isinstance(data, bool):
+        if isinstance(data, float) and not math.isfinite(data):
+            raise SchemaValidationError(f"{path}: sayı sonlu (finite) olmalıdır.")
         minimum = schema.get("minimum")
         maximum = schema.get("maximum")
         if minimum is not None and data < minimum:
@@ -420,6 +427,7 @@ class CapabilitySpec:
     source: str = "builtin"
     availability_check: Callable[[], tuple[bool, str]] | None = None
     internal: bool = False  # Yaver's own local plans use it; it is never offered to a model
+    output_schema: dict[str, Any] | None = None
 
     def check_available(self) -> tuple[bool, str]:
         if self.availability_check is None:

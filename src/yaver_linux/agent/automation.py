@@ -3092,6 +3092,7 @@ class AutomationService:
                                 "day_of_month": {"type": "integer", "minimum": 1, "maximum": 31},
                                 "cron": {"type": "string"},
                             },
+                            "additionalProperties": False,
                         },
                         "condition": {
                             "type": "object",
@@ -3101,6 +3102,7 @@ class AutomationService:
                                 "threshold": {"type": "number"},
                                 "path": {"type": "string"},
                             },
+                            "additionalProperties": False,
                         },
                         "steps": {
                             "type": "array",
@@ -3114,6 +3116,7 @@ class AutomationService:
                                     "idempotent": {"type": "boolean"},
                                     "requires_approval": {"type": "boolean"},
                                 },
+                                "additionalProperties": False,
                             },
                         },
                         "misfire_policy": {"type": "string", "enum": ["coalesce", "skip", "run_once"]},

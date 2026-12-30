@@ -1962,9 +1962,14 @@ class AntigravityAcpProvider(ChatProvider):
             method = str(data.get("method") or "")
             params = data.get("params") if isinstance(data.get("params"), dict) else {}
             if method == "session/request_permission":
-                if self._resume_guard and (self.session_id == self._resume_guard[2]
-                                           or params.get("sessionId") != self.session_id
-                                           or self._cancel_requested):
+                if (
+                    (params.get("sessionId") and self.session_id and params.get("sessionId") != self.session_id)
+                    or (self._resume_guard and (
+                        self.session_id == self._resume_guard[2]
+                        or params.get("sessionId") != self.session_id
+                        or self._cancel_requested
+                    ))
+                ):
                     self._write({"jsonrpc": "2.0", "id": req_id, "result": {"outcome": {"outcome": "cancelled"}}})
                     return
                 # Security gate: ONLY permit MCP calls routed to Yaver's authenticated `yaver_core`
@@ -1989,7 +1994,17 @@ class AntigravityAcpProvider(ChatProvider):
                     str(params.get("title") or "").strip().lower(),
                 )
                 _YAVER_IDENT_RE = re.compile(r"^(?:mcp__yaver_core__|yaver_core[:/.])[a-z0-9_.-]+$")
-                is_builtin_kind = tc_kind in ("execute", "terminal", "shell", "edit", "write", "delete", "read", "search", "fetch")
+                _BUILTIN_KINDS = (
+                    "execute", "terminal", "shell", "bash", "command", "run",
+                    "edit", "write", "delete", "read", "search", "fetch",
+                    "fs", "filesystem", "file", "subagent", "delegate",
+                )
+                _BUILTIN_NAMES = (
+                    "bash", "sh", "zsh", "shell", "execute", "run_command", "terminal",
+                    "write_file", "edit_file", "read_file", "delete_file", "list_dir",
+                    "invoke_subagent", "delegate_subtasks",
+                )
+                is_builtin_kind = tc_kind in _BUILTIN_KINDS or any(n in _BUILTIN_NAMES for n in name_fields if n)
                 exact_server_match = any(s == "yaver_core" for s in server_fields)
                 exact_name_match = any(bool(_YAVER_IDENT_RE.fullmatch(n)) for n in name_fields if n)
                 is_jarvis_mcp = (not is_builtin_kind) and (exact_server_match or exact_name_match)

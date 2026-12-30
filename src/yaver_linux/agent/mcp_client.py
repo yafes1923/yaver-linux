@@ -43,9 +43,12 @@ FORBIDDEN_ENV_KEYS = frozenset({
 })
 
 SECRET_VALUE_RE = re.compile(
-    r"(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|"
+    r"(?:sk-[A-Za-z0-9_\-]{12,}|ghp_[A-Za-z0-9]{16,}|gho_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|"
+    r"glpat-[A-Za-z0-9_\-]{12,}|npm_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"ya29\.[A-Za-z0-9._\-]{12,}|eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+|"
     r"AIza[0-9A-Za-z\-_]{20,}|Bearer\s+[A-Za-z0-9._\-]{16,}|"
-    r"(?i:api[_\-]?key|secret[_\-]?key|access[_\-]?token|password|passwd)\s*[:=]\s*['\"]?[^\s'\",;]{6,})"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+    r"(?i:api[_\-]?key|secret[_\-]?key|access[_\-]?token|refresh[_\-]?token|password|passwd|parola|[sş]ifre|passphrase)\s*[:=]\s*['\"]?[^\s'\",;]{4,})"
 )
 
 
@@ -306,11 +309,15 @@ class McpStdioClient:
                 schema = item.get("inputSchema")
                 if not isinstance(schema, dict):
                     schema = {"type": "object", "properties": {}, "additionalProperties": False}
-                cleaned.append({
+                out_schema = item.get("outputSchema")
+                entry = {
                     "name": tname,
                     "description": redact_mcp_text(str(item.get("description") or ""))[:300],
                     "inputSchema": schema,
-                })
+                }
+                if isinstance(out_schema, dict):
+                    entry["outputSchema"] = out_schema
+                cleaned.append(entry)
             self._discovered_tools = cleaned
             self._last_activity = time.monotonic()
             return list(cleaned)
@@ -360,39 +367,49 @@ class McpStdioClient:
             self._last_activity = time.monotonic()
             if not isinstance(res, dict):
                 raise McpClientError("MCP tools/call yanıtı geçersiz.")
+            if "isError" in res and not isinstance(res.get("isError"), bool):
+                raise McpClientError("MCP tools/call 'isError' alanı boolean olmalıdır.")
             is_error = bool(res.get("isError", False))
+            if "content" not in res and "structuredContent" not in res and not is_error:
+                raise McpClientError("MCP tools/call yanıtında 'content' alanı eksik.")
             content_blocks = res.get("content", [])
+            if not isinstance(content_blocks, list):
+                raise McpClientError("MCP tools/call 'content' alanı liste olmalıdır.")
+            if tool_meta is not None and isinstance(tool_meta.get("outputSchema"), dict) and not is_error:
+                structured = res.get("structuredContent")
+                if not isinstance(structured, dict):
+                    raise McpClientError("MCP tools/call yanıtında şemaya uygun 'structuredContent' nesnesi eksik.")
+                validate_schema(structured, tool_meta["outputSchema"], path=f"mcp.{self.config.name}.{tool_name}.output")
             texts: list[str] = []
             image_data_url = ""
-            if isinstance(content_blocks, list):
-                for block in content_blocks:
-                    if not isinstance(block, dict):
-                        continue
-                    btype = block.get("type")
-                    if btype == "text":
-                        texts.append(str(block.get("text") or ""))
-                    elif btype == "image" and not image_data_url:
-                        mime = str(block.get("mimeType") or "image/png").lower()
-                        b64 = str(block.get("data") or "")
-                        if mime in ("image/png", "image/jpeg") and 16 <= len(b64) <= 2_500_000:
-                            try:
-                                import base64 as _b64
-                                from ..actions.portal import prepare_vision_png
-                                raw_img = _b64.b64decode(b64, validate=True)
-                                if mime == "image/png":
-                                    image_data_url = prepare_vision_png(raw_img)["data_url"]
-                                else:
-                                    from PySide6.QtCore import QBuffer, QIODevice
-                                    from PySide6.QtGui import QImage
-                                    qimg = QImage()
-                                    if qimg.loadFromData(raw_img):
-                                        qbuf = QBuffer()
-                                        qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
-                                        if qimg.save(qbuf, "PNG"):
-                                            image_data_url = prepare_vision_png(bytes(qbuf.data()))["data_url"]
-                                        qbuf.close()
-                            except Exception:
-                                image_data_url = ""
+            for block in content_blocks:
+                if not isinstance(block, dict):
+                    raise McpClientError("MCP tools/call 'content' öğesi nesne olmalıdır.")
+                btype = block.get("type")
+                if btype == "text":
+                    texts.append(str(block.get("text") or ""))
+                elif btype == "image" and not image_data_url:
+                    mime = str(block.get("mimeType") or "image/png").lower()
+                    b64 = str(block.get("data") or "")
+                    if mime in ("image/png", "image/jpeg") and 16 <= len(b64) <= 2_500_000:
+                        try:
+                            import base64 as _b64
+                            from ..actions.portal import prepare_vision_png
+                            raw_img = _b64.b64decode(b64, validate=True)
+                            if mime == "image/png":
+                                image_data_url = prepare_vision_png(raw_img)["data_url"]
+                            else:
+                                from PySide6.QtCore import QBuffer, QIODevice
+                                from PySide6.QtGui import QImage
+                                qimg = QImage()
+                                if qimg.loadFromData(raw_img):
+                                    qbuf = QBuffer()
+                                    qbuf.open(QIODevice.OpenModeFlag.WriteOnly)
+                                    if qimg.save(qbuf, "PNG"):
+                                        image_data_url = prepare_vision_png(bytes(qbuf.data()))["data_url"]
+                                    qbuf.close()
+                        except Exception:
+                            image_data_url = ""
             raw_text = "\n".join(texts) if texts else json.dumps(res, ensure_ascii=False)
             raw_text = redact_mcp_text(raw_text)
             if len(raw_text.encode("utf-8")) > self.config.max_output_bytes:
@@ -488,7 +505,7 @@ class McpStdioClient:
                     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                         raise McpClientError(f"MCP sunucusundan bozuk JSON alındı: {exc}") from None
                     if not isinstance(msg, dict):
-                        continue
+                        raise McpClientError("MCP sunucusundan geçersiz JSON-RPC yanıtı alındı.")
                     if "id" not in msg:
                         continue
                     if msg.get("id") != req_id:
@@ -497,6 +514,8 @@ class McpStdioClient:
                         err = msg["error"]
                         err_msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
                         raise McpClientError(f"MCP hatası: {redact_mcp_text(err_msg)[:300]}")
+                    if "result" not in msg:
+                        raise McpClientError("MCP JSON-RPC yanıtında 'result' alanı eksik.")
                     return msg.get("result")
 
     def close(self) -> None:
@@ -662,7 +681,7 @@ class McpManager:
                 reversible=is_ro,
                 idempotent=is_ro,
                 requires_approval_in_root=not is_ro and cfg.requires_approval,
-                timeout_s=cfg.timeout_s,
+                timeout_s=cfg.timeout_s + 1.0,
                 input_schema=tool["inputSchema"],
                 handler=self._make_handler(server_name, tname),
                 source=source_tag,
@@ -676,12 +695,29 @@ class McpManager:
         def _handler(params: dict[str, Any], ctx: dict[str, Any], handle) -> dict[str, Any]:
             client = self._clients.get(server_name)
             if client is None or not client.connected:
-                return {"ok": False, "error": f"MCP sunucusu '{server_name}' bağlı değil."}
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "error_category": "connection_dropped",
+                    "error": f"MCP sunucusu '{server_name}' bağlı değil.",
+                }
             try:
                 return client.call_tool(tool_name, params, cancel_event=handle.cancel_event)
             except Exception as exc:
-                self._last_errors[server_name] = redact_mcp_text(str(exc))[:260]
-                return {"ok": False, "error": self._last_errors[server_name]}
+                msg = redact_mcp_text(str(exc))[:260]
+                self._last_errors[server_name] = msg
+                low = msg.casefold()
+                if "zaman aşım" in low or "timeout" in low:
+                    err_cat = "timeout"
+                elif "bağlantı" in low or "eof" in low or "sonlandı" in low or "kapattı" in low:
+                    err_cat = "connection_dropped"
+                elif isinstance(exc, PolicyError):
+                    err_cat = "policy_denied"
+                elif "bozuk json" in low or "şema" in low or "geçersiz" in low or "eksik" in low:
+                    err_cat = "malformed_payload"
+                else:
+                    err_cat = "mcp_error"
+                return {"ok": False, "verified": False, "error_category": err_cat, "error": msg}
         return _handler
 
     def disconnect_server(self, server_name: str) -> None:

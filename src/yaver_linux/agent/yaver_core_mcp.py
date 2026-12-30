@@ -49,6 +49,7 @@ from .codex_runtime import (
 from .contracts import (
     sanitize_external_output,
     output_gives_orders,
+    validate_schema,
     ActionPlanStep,
     CapabilitySpec,
     ExecutionPlan,
@@ -66,6 +67,52 @@ from .runtime import tool_arguments_digest, tool_intent_digest
 from .runtime import PendingToolApproval, RuntimeToolRecord, is_browser_tool, is_network_tool
 
 SUPPORTED_MCP_VERSIONS = ("2025-03-26", "2024-11-05")
+
+_FORBIDDEN_SUBAGENT_CAPABILITIES = frozenset({
+    "agent.delegate_subtasks",
+    "guardian.configure",
+    "yaver.update_setting",
+    "files.trash",
+    "files.trash_batch",
+    "desktop.click",
+    "desktop.type_text",
+    "desktop.press_key",
+    "desktop.drag",
+    "desktop.run_batch",
+})
+_FORBIDDEN_SUBAGENT_PREFIXES = (
+    "admin.",
+    "system.service",
+    "packages.prepare",
+    "packages.install",
+    "packages.remove",
+    "packages.execute",
+    "interaction.",
+)
+_YAVER_DISCOVER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "category": {"type": "string", "maxLength": 64},
+        "domain": {"type": "string", "maxLength": 64},
+        "query": {"type": "string", "maxLength": 200},
+    },
+    "additionalProperties": False,
+}
+_YAVER_CALL_DEFERRED_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["capability"],
+    "properties": {
+        "capability": {"type": "string", "minLength": 1, "maxLength": 120},
+        "arguments": {"type": "object", "additionalProperties": True},
+        "arguments_json": {"type": "string", "maxLength": 64000},
+    },
+    "additionalProperties": False,
+}
+
+
+def _is_subagent_capability_forbidden(cap_name: str) -> bool:
+    c = str(cap_name or "").strip()
+    return c in _FORBIDDEN_SUBAGENT_CAPABILITIES or c.startswith(_FORBIDDEN_SUBAGENT_PREFIXES)
 
 _UNSUPPORTED_PORTABLE_SCHEMA_KEYS = frozenset({
     "additionalProperties",
@@ -527,6 +574,9 @@ class YaverCoreMcpServer:
             if ap.conversation_id != self._conversation_id:
                 self._deny_waiter_locked(waiter, "Aktif sohbet değiştiği için önceki onay reddedildi.")
                 return False
+            if (ap.turn_id or self._turn_id) and ap.turn_id != self._turn_id:
+                self._deny_waiter_locked(waiter, "Aktif sohbet turu değiştiği için önceki onay reddedildi.")
+                return False
             if ap.is_expired():
                 self._deny_waiter_locked(waiter, "Onay süresi dolduğu için işlem çalıştırılmadı.")
                 return False
@@ -703,10 +753,15 @@ class YaverCoreMcpServer:
         tools_closed_tr: str = "",
     ) -> str:
         tok = f"sub-{secrets.token_urlsafe(24)}"
+        filtered_caps = (
+            frozenset(c for c in allowed_capabilities if not _is_subagent_capability_forbidden(c))
+            if allowed_capabilities is not None
+            else None
+        )
         with self._lock:
             self._subagent_tokens[tok] = {
                 "agent_label": str(agent_label or "Alt ajan")[:64],
-                "allowed_capabilities": frozenset(allowed_capabilities) if allowed_capabilities is not None else None,
+                "allowed_capabilities": filtered_caps,
                 "allow_mutations": bool(allow_mutations),
                 "tools_until": tools_until,
                 "tools_closed_tr": tools_closed_tr,
@@ -835,7 +890,7 @@ class YaverCoreMcpServer:
             if engine_ready and spec.name in LEGACY_INPUT_CAPABILITIES:
                 continue
             if sub_scope is not None:
-                if spec.name == "agent.delegate_subtasks":
+                if _is_subagent_capability_forbidden(spec.name):
                     continue
                 if sub_allowed is not None and spec.name not in sub_allowed:
                     continue
@@ -883,27 +938,13 @@ class YaverCoreMcpServer:
         tools.append({
             "name": "yaver_discover_tools",
             "description": f"[R0] Ertelenmiş {deferred_count} yeteneği kategori/kelimeyle ara ve şemalarını al.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "category": {"type": "string"},
-                    "domain": {"type": "string"},
-                    "query": {"type": "string"},
-                },
-            },
+            "inputSchema": _portable_mcp_schema(_YAVER_DISCOVER_SCHEMA),
             "annotations": {"readOnlyHint": True},
         })
         tools.append({
             "name": "yaver_call_deferred_tool",
             "description": "Keşfedilen ertelenmiş yeteneği güvenlik/onay hattıyla çağır.",
-            "inputSchema": {
-                "type": "object",
-                "required": ["capability"],
-                "properties": {
-                    "capability": {"type": "string"},
-                    "arguments_json": {"type": "string"},
-                },
-            },
+            "inputSchema": _portable_mcp_schema(_YAVER_CALL_DEFERRED_SCHEMA),
         })
         return tools, lookup
 
@@ -1051,15 +1092,25 @@ class YaverCoreMcpServer:
         if tool_name == "yaver_discover_tools":
             if sub_scope is not None:
                 return {"isError": True, "content": [{"type": "text", "text": "Alt ajan kapsam dışı araç keşfi yapamaz."}]}
+            try:
+                validated_disc = validate_schema(raw_args, _YAVER_DISCOVER_SCHEMA, path="yaver_discover_tools")
+            except SchemaValidationError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": f"Parametre doğrulama hatası (yaver_discover_tools): {exc}"}]}
             with self._lock:
                 if self._turn_active and (turn_token is None or turn_token == self._turn_token):
-                    return self._discover_deferred(raw_args)
+                    return self._discover_deferred(validated_disc)
             return {"isError": True, "content": [{"type": "text", "text": "Yetkili aktif sohbet turu bulunmuyor."}]}
         if tool_name == "yaver_call_deferred_tool":
-            cap = str(raw_args.get("capability") or "").strip()
-            sub_args = raw_args.get("arguments")
-            if sub_args is None and "arguments_json" in raw_args:
-                raw_j = str(raw_args.get("arguments_json") or "{}").strip() or "{}"
+            if sub_scope is not None:
+                return {"isError": True, "content": [{"type": "text", "text": "Alt ajan kapsam dışı ertelenmiş araç çağrısı yapamaz."}]}
+            try:
+                validated_def = validate_schema(raw_args, _YAVER_CALL_DEFERRED_SCHEMA, path="yaver_call_deferred_tool")
+            except SchemaValidationError as exc:
+                return {"isError": True, "content": [{"type": "text", "text": f"Parametre doğrulama hatası (yaver_call_deferred_tool): {exc}"}]}
+            cap = str(validated_def.get("capability") or "").strip()
+            sub_args = validated_def.get("arguments")
+            if sub_args is None and "arguments_json" in validated_def:
+                raw_j = str(validated_def.get("arguments_json") or "{}").strip() or "{}"
                 try:
                     sub_args = json.loads(raw_j)
                 except Exception:
@@ -1128,8 +1179,8 @@ class YaverCoreMcpServer:
             return _deny_and_record(capability, DenialSource.TOOL_LIMITATION, f"Kayıtlı olmayan yetenek: {capability}", policy_limited=False)
 
         if sub_scope is not None:
-            if capability == "agent.delegate_subtasks":
-                return _deny_and_record(capability, DenialSource.YAVER_POLICY, "Alt ajan yeni alt ajan başlatamaz (özyineleme engeli).")
+            if _is_subagent_capability_forbidden(capability):
+                return _deny_and_record(capability, DenialSource.YAVER_POLICY, f"Alt ajan yetki profili '{capability}' aracını çalıştıramaz (yetki yükseltme/özyineleme engeli).")
             sub_allowed = sub_scope.get("allowed_capabilities")
             if sub_allowed is not None and capability not in sub_allowed:
                 return _deny_and_record(capability, DenialSource.YAVER_POLICY, f"{agent_label} profili '{capability}' aracına yetkili değil.")
@@ -1456,8 +1507,17 @@ class YaverCoreMcpServer:
             self._keep_record(rec, cid, tid)
         self._tell_of(rec, tid)  # without the lock: whoever listens may hold its own and be asking this object something
 
-        # Step 9: UntrustedContent wrapping + optional validated MCP image content
+        # Step 9: UntrustedContent wrapping + optional validated MCP image content + output schema validation
         result = self._format_mcp_result(capability, ok, raw_data, summary, skip_image=dedup_img)
+        if spec.output_schema is not None and ok:
+            try:
+                validate_schema(raw_data, spec.output_schema, path=f"{capability}.output")
+            except SchemaValidationError as exc:
+                return {
+                    "isError": True,
+                    "content": [{"type": "text", "text": f"Araç çıktı şeması doğrulanamadı ({capability}): {exc}"}],
+                    "structuredContent": {"ok": False, "capability": capability, "error": str(exc)},
+                }
         if not dedup_img and any(c.get("type") == "image" for c in (result.get("content") or [])):
             with self._lock:
                 self._strategy_monitor.record_sent_image(capability, raw_data)

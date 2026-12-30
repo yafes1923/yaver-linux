@@ -9963,6 +9963,7 @@ class GuardianService:
                                 "ram_avail_pct_warn": {"type": "number"},
                                 "ram_avail_pct_crit": {"type": "number"},
                             },
+                            "additionalProperties": False,
                         },
                         "add_rule": {
                             "type": "object",
@@ -9987,6 +9988,7 @@ class GuardianService:
                                 "notify_desktop": {"type": "boolean"},
                                 "notify_spoken": {"type": "boolean"},
                             },
+                            "additionalProperties": False,
                         },
                         "remove_rule_id": {"type": "string", "maxLength": 64},
                     },

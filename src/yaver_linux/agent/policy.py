@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import json
 import re
 import time
 import uuid
@@ -37,6 +39,35 @@ class ApprovalRecord:
     issued_at: float
     expires_at: float
     conversation_id: str = ""
+    turn_id: str = ""
+    scope: str = ""
+    action: str = ""
+    target: str = ""
+    params_digest: str = ""
+
+
+def _plan_binding_fields(plan: ExecutionPlan) -> tuple[str, str, str, str]:
+    """Compute canonical (action, params_digest, target, scope) binding for an ExecutionPlan."""
+    steps = tuple(getattr(plan, "steps", ()) or ())
+    action = ",".join(str(getattr(s, "capability", "") or "") for s in steps)
+    params_payload = [
+        {"capability": str(getattr(s, "capability", "") or ""), "params": dict(getattr(s, "params", {}) or {})}
+        for s in steps
+    ]
+    params_digest = hashlib.sha256(
+        json.dumps(params_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    target = json.dumps(
+        {
+            "paths": list(getattr(plan, "affected_paths", ()) or ()),
+            "services": list(getattr(plan, "affected_services", ()) or ()),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    scope = str(getattr(plan, "workspace_root", "") or "")
+    return action, params_digest, target, scope
 
 
 @dataclass(frozen=True)
@@ -490,6 +521,7 @@ class PermissionGate:
         self._file_service = file_service
         self._desktop_service = desktop_service
         self.conversation_id_getter: Callable[[], str] = lambda: ""
+        self.turn_id_getter: Callable[[], str] = lambda: ""
         self.auth_engine = None
         self.target_reader = None
         self._approvals: dict[str, ApprovalRecord] = {}
@@ -575,6 +607,8 @@ class PermissionGate:
         *,
         origin: TrustBoundary = TrustBoundary.USER,
         conversation_id: str = "",
+        turn_id: str = "",
+        scope: str = "",
     ) -> ApprovalRecord:
         if not origin.is_trusted_authorization_source:
             raise PolicyError("Dış içerik veya model çıktısı kullanıcı onayı üretemez.")
@@ -585,6 +619,10 @@ class PermissionGate:
         if plan.is_expired(self.clock()):
             raise PolicyError("Planın süresi doldu; güvenlik için isteği yeniden oluştur.")
         now = self.clock()
+        eff_conv = str(conversation_id or self.conversation_id_getter() or "")
+        eff_turn = str(turn_id or self.turn_id_getter() or "")
+        action, params_digest, target, plan_scope = _plan_binding_fields(plan)
+        eff_scope = str(scope or plan_scope)
         record = ApprovalRecord(
             token=uuid.uuid4().hex,
             plan_id=plan.plan_id,
@@ -592,7 +630,12 @@ class PermissionGate:
             mode=mode.value,
             issued_at=now,
             expires_at=now + self.ttl_seconds,
-            conversation_id=str(conversation_id or ""),
+            conversation_id=eff_conv,
+            turn_id=eff_turn,
+            scope=eff_scope,
+            action=action,
+            target=target,
+            params_digest=params_digest,
         )
         # Keep only one active approval per plan_id (and bounded total approvals)
         self._approvals = {
@@ -609,6 +652,8 @@ class PermissionGate:
         mode: Mode,
         *,
         conversation_id: str = "",
+        turn_id: str = "",
+        scope: str = "",
     ) -> ApprovalRecord:
         if not isinstance(token, str) or not token.strip():
             raise PolicyError("Bu plan için açık kullanıcı onayı gerekli.")
@@ -618,10 +663,24 @@ class PermissionGate:
             raise PolicyError("Onay kaydı bulunamadı veya daha önce kullanıldı; yeniden onay gerekli.")
         if record.plan_id != plan.plan_id or record.digest != plan.digest:
             raise PolicyError("İşlem planı veya parametreleri değişti; önceki onay geçersiz, yeniden onay gerekli.")
+        action, params_digest, target, plan_scope = _plan_binding_fields(plan)
+        if (
+            (record.action and record.action != action)
+            or (record.params_digest and record.params_digest != params_digest)
+            or (record.target and record.target != target)
+        ):
+            raise PolicyError("İşlem eylemi, parametreleri veya hedefi değişti; önceki onay geçersiz, yeniden onay gerekli.")
+        eff_scope = str(scope or plan_scope)
+        if (record.scope or eff_scope) and record.scope != eff_scope:
+            raise PolicyError("İşlem kapsamı değişti veya genişletildi; önceki onay geçersiz, yeniden onay gerekli.")
         if record.mode != mode.value or mode is Mode.ADVICE:
             raise PolicyError("Çalışma modu değişti; önceki onay geçersiz.")
         if now > record.expires_at or plan.is_expired(now):
             raise PolicyError("Onay süresi doldu; devam etmek için planı yeniden onayla.")
-        if record.conversation_id and conversation_id and record.conversation_id != conversation_id:
+        eff_conv = str(conversation_id or self.conversation_id_getter() or "")
+        if record.conversation_id and record.conversation_id != eff_conv:
             raise PolicyError("Farklı bir konuşmada verilen onay bu konuşmada yeniden kullanılamaz.")
+        eff_turn = str(turn_id or self.turn_id_getter() or "")
+        if record.turn_id and record.turn_id != eff_turn:
+            raise PolicyError("Farklı bir turda verilen onay sonraki turlarda yeniden kullanılamaz.")
         return record
