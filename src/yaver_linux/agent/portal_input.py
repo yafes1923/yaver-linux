@@ -25,6 +25,7 @@ from typing import Any
 import psutil
 from PySide6.QtCore import QObject, Property, Signal, Slot, QTimer, SLOT
 
+from .. import dbus_wait
 from ..actions.portal import portal_options, unpack_dbus
 from ..security import Mode, PolicyError, require_normal_user
 from .interaction import BLOCKED_AUTH_APPS, BLOCKED_AUTH_TEXT_RE, probe_desktop_interaction_capabilities
@@ -321,7 +322,7 @@ class WaylandPortalInputController(QObject):
     def _send(self, msg):
         """Deliver one input event and tell the takeover guard that it was Yaver's."""
         try:
-            return self._bus.call(msg, timeout=2000)
+            return dbus_wait.call(self._bus, msg, 2000)
         finally:
             if self.presence_marker is not None:
                 self.presence_marker.note_input()
@@ -372,7 +373,7 @@ class WaylandPortalInputController(QObject):
             raise PolicyError("Bu profilin KDE izin kayıtları başka bir Yaver sürecinde kullanımda.")
         lock = QDBusMessage.createMethodCall("org.freedesktop.ScreenSaver", "/ScreenSaver",
                                             "org.freedesktop.ScreenSaver", "GetActive")
-        reply = self._bus.call(lock, timeout=1000)
+        reply = dbus_wait.call(self._bus, lock, 1000)
         if reply.type() != QDBusMessage.MessageType.ReplyMessage or reply.arguments() != [False]:
             raise PolicyError("Kilit durumu doğrulanamadı; KDE girdi izni istenmedi.")
         self._locked = False
@@ -427,7 +428,7 @@ class WaylandPortalInputController(QObject):
             self._bus.connect(self.SERVICE, self._session_handle, "org.freedesktop.portal.Session", "Closed", self, SLOT("on_session_closed()"))
             version_call = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, "org.freedesktop.DBus.Properties", "Get")
             version_call.setArguments([self.REMOTE, "version"])
-            values = self._bus.call(version_call, timeout=1000).arguments()
+            values = dbus_wait.call(self._bus, version_call, 1000).arguments()
             version = unpack_dbus(values[0]) if values else None
             if type(version) == int and version >= 2 and (portal_app_registered(self._bus) or ensure_portal_app_registered(self._bus)):
                 store = self.restore_store
@@ -545,7 +546,7 @@ class WaylandPortalInputController(QObject):
             from PySide6.QtDBus import QDBusMessage, QDBusObjectPath
             msg = QDBusMessage.createMethodCall(self.SERVICE, self.PATH, self.REMOTE, "ConnectToEIS")
             msg.setArguments([QDBusObjectPath(self._session_handle), {}])
-            rep = self._bus.call(msg, timeout=2000)
+            rep = dbus_wait.call(self._bus, msg, 2000)
             if rep.type() == QDBusMessage.MessageType.ReplyMessage and rep.arguments():
                 arg0 = rep.arguments()[0]
                 if hasattr(arg0, "fileDescriptor") and arg0.fileDescriptor() >= 0:
@@ -992,7 +993,7 @@ class WaylandPortalInputController(QObject):
         msg = QDBusMessage.createMethodCall("org.kde.klipper", "/klipper", "org.kde.klipper.klipper", method)
         if args:
             msg.setArguments(list(args))
-        rep = self._bus.call(msg, timeout=1500)
+        rep = dbus_wait.call(self._bus, msg, 1500)
         if rep.type() == QDBusMessage.MessageType.ErrorMessage:
             raise RuntimeError(rep.errorMessage())
         values = rep.arguments()

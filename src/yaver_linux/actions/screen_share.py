@@ -456,8 +456,9 @@ def _exclusive_live_consumer(live_stream, *, timeout: float = 1.5):
 class FrameJob(QThread):
     result = Signal(int, dict)
 
-    def __init__(self, epoch, fd, stream, reader, parent, live_stream=None):
+    def __init__(self, epoch, fd, stream, reader, parent, live_stream=None, paint=None):
         super().__init__(parent)
+        self.paint = paint or (lambda frame: frame)
         self.epoch = epoch
         self.fd = os.dup(fd)
         self.stream = stream
@@ -508,7 +509,7 @@ class FrameJob(QThread):
                                     frame_meta = {'stream_mode': 'oneshot_recovery', 'frame_age_ms': 0.0}
                     except Exception:
                         pass
-                prepared = prepare_vision_image(frame, detail='balanced')
+                prepared = prepare_vision_image(self.paint(frame), detail='balanced')
                 result = dict(prepared, **frame_meta)
                 result['frame_health'] = health
                 result['_raw_frame'] = frame
@@ -523,6 +524,7 @@ class FrameJob(QThread):
 
 class ScreenShareSession(PortalSession):
     captured = Signal(int, dict)
+    paint_secrets = None  # paints password fields over in a picture that goes to a model; set by the agent, called in the job's thread
     controlChanged = Signal(bool, str, int, object)
     visionReadyChanged = Signal()
     _warmReady = Signal(int, bool, str)
@@ -1076,7 +1078,8 @@ class ScreenShareSession(PortalSession):
         self._guard(None, require_focus=False)
         if self.jobs:
             raise PolicyError('Önceki ekran karesi isteği henüz tamamlanmadı.')
-        job = FrameJob(self.generation, self.fd, self.streams[0], self.frames, self, live_stream=getattr(self, '_live_stream', None))
+        job = FrameJob(self.generation, self.fd, self.streams[0], self.frames, self, live_stream=getattr(self, '_live_stream', None),
+                       paint=self.paint_secrets)
         self.jobs.append(job)
         job.result.connect(self._frame_ready)
         job.finished.connect(lambda: self._reap(job))

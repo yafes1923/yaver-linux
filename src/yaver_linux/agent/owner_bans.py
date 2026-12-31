@@ -863,11 +863,17 @@ class Memory:
         chat = self._chats.get(cid) or self._load(cid) or {}
         before = next(iter(reversed(chat.get("now") or ())), "")
         self._stand(cid, text, before if before != text else "", at)
-        if chat and chat["now"] and chat["now"][-1] == text:
-            chat["at"][-1] = at  # asked once more
-            for refused in chat["refused"]:
-                refused["fresh"] = False
-            self._save(cid)
+        if chat:
+            changed = False
+            if chat["now"] and chat["now"][-1] == text:
+                chat["at"][-1] = at  # asked once more
+                changed = True
+            if chat["refused"]:
+                for refused in chat["refused"]:
+                    refused["fresh"] = False
+                changed = True
+            if changed:
+                self._save(cid)
         if chat and _lift_orders(text):
             self._forget_lifted(chat, text)
             self._save(cid)

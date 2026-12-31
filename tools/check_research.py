@@ -9,15 +9,15 @@ from PySide6.QtCore import QCoreApplication, QTimer
 from yaver_linux.controller import Controller
 
 
-if __name__=='__main__':
+def _main() -> int:
     if sys.argv[1:]==['--market-gui-smoke']:
         import subprocess
         result=subprocess.run([sys.executable,str(Path(__file__).with_name('check_market_ui.py'))],timeout=25)
-        raise SystemExit(result.returncode)
+        return result.returncode
     if sys.argv[1:2] in (['--public-smoke'],['--image-smoke']):
         import subprocess
         result=subprocess.run([sys.executable,str(Path(__file__).with_name('check_public_data.py'))]+(['--image'] if sys.argv[1:2] == ['--image-smoke'] else [])+sys.argv[2:],timeout=70)
-        raise SystemExit(result.returncode)
+        return result.returncode
     if sys.argv[1:]==['--direct']:
         import traceback
         from yaver_linux.network.web import research
@@ -30,8 +30,8 @@ if __name__=='__main__':
         except Exception as exc:
             print(type(exc).__name__,sanitize(str(exc))[:300])
             print([(Path(frame.filename).name,frame.name,frame.lineno) for frame in traceback.extract_tb(exc.__traceback__)])
-            raise SystemExit(1)
-        raise SystemExit()
+            return 1
+        return 0
     os.environ['PYTHONPATH']=str(Path(__file__).resolve().parents[1]/'src')
     gui=sys.argv[1:]==['--gui']
     if gui:
@@ -51,14 +51,16 @@ if __name__=='__main__':
         engine=None
         if gui:
             from PySide6.QtCore import QUrl
-            from PySide6.QtQml import QQmlApplicationEngine
+            from PySide6.QtQml import QQmlApplicationEngine,qmlRegisterType
+            from yaver_linux.ui.holographic_face import HolographicFaceItem
+            qmlRegisterType(HolographicFaceItem,'YaverUi',1,0,'HolographicFace')
             engine=QQmlApplicationEngine()
             engine.rootContext().setContextProperty('backend',controller)
             engine.load(QUrl.fromLocalFile(str(Path(__file__).resolve().parents[1]/'src/yaver_linux/ui/Main.qml')))
-            if not engine.rootObjects(): controller.close(); raise SystemExit(3)
+            if not engine.rootObjects(): controller.close(); return 3
         started=False
         def begin():
-            global started
+            nonlocal started
             if not controller.memory.ready or controller.memory.busy:
                 QTimer.singleShot(20,begin); return
             started=True
@@ -83,4 +85,8 @@ if __name__=='__main__':
             from shiboken6 import delete
             delete(engine)
         controller.close()
-        raise SystemExit(code)
+        return code
+
+
+if __name__=='__main__':
+    raise SystemExit(_main())

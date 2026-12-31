@@ -437,7 +437,10 @@ class ActionService(QObject):
   if self.plan.target and self.plan.action not in ('system.update','folder.create','reminder.schedule','reminder.cancel'):
    target=json.loads(self.plan.target)
    from .steam import launch_args
-   value['command']=shlex.join([target['program']]+target.get('args',[])+launch_args(self.plan.action,self.plan.params))
+   prog=target.get('program') or (target.get('exec') or [None])[0] or target.get('desktop_id') or ''
+   if prog:
+    extra=target.get('args',[]) if 'program' in target else (target.get('exec') or [])[1:]
+    value['command']=shlex.join([prog]+list(extra or [])+launch_args(self.plan.action,self.plan.params))
   if self.plan.action=='desktop.close':value['note']='Yalnız doğrulanmış pencere normal kapatma isteği alabilir. İzinli Wayland pencere köprüsü yoksa kapatma yapılmaz.'
   if self.plan.action=='desktop.focus':value['note']='Yalnız açık ve doğrulanmış Wayland penceresi öne getirilebilir.'
   if self.plan.action=='steam.close':value['note']='Steam normal kapatma isteği alacak; açık oyun ve kaydedilmemiş ilerleme etkilenebilir. Zorla süreç öldürülmez.'

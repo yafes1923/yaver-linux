@@ -78,7 +78,8 @@ def exercise():
   dialog=window.findChild(QObject,'savedConversations');check('history_popup',dialog.property('visible'));QMetaObject.invokeMethod(dialog,'close')
   new_item=window.findChild(QObject,'menuNewChat');new_item.triggered.emit();QTest.qWait(50);check('new_conversation',not backend.messages)
   check('empty_list_without_welcome_card',item('messageHistory').property('count')==0
-        and not exists('emptyChatGreeting') and item('conversationTitle').property('text')=='Merhaba Enes')
+        and not exists('emptyChatGreeting') and not exists('conversationTitle')
+        and item('homeGreeting').property('text').endswith('Enes'))
   window.resize(1420,940);QTest.qWait(100);capture('empty');window.resize(800,700);QTest.qWait(100)
   backend._messages=PUBLIC.copy();backend.messagesChanged.emit()
   keys=list(window.property('pageKeys').toVariant())
@@ -161,6 +162,6 @@ def observe(*a,**kw):
 run=production._run;sys.argv=[sys.argv[0],'--smoke-test']
 # Stop the production smoke timer from ending the interaction sequence early.
 shot=QTimer.singleShot
-with patch('yaver_linux.controller.Controller',side_effect=observe),patch('yaver_linux.app._run',side_effect=lambda a,p,r:run(a,p,directory)),patch.object(QTimer,'singleShot',side_effect=lambda ms,cb:shot(30000 if ms==4000 else ms,cb)):
+with patch('yaver_linux.controller.Controller',side_effect=observe),patch('yaver_linux.app._run',side_effect=lambda a,p,r:run(a,p,directory)),patch.object(QTimer,'singleShot',side_effect=lambda ms,*rest:shot(30000 if ms==4000 else ms,*rest)):
  code=production.main()
 report['cleanup_closed']=backend._closed;(args.output/'result.json').write_text(json.dumps(report,ensure_ascii=False,indent=2));runtime.cleanup();raise SystemExit(code)

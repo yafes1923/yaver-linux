@@ -497,7 +497,9 @@ class LostProtectionTests(Temp):
         store.close()
 
     def test_budget_message_points_at_a_button_that_exists(self):
-        page = (UI / "SettingsPage.qml").read_text()
+        settings = (UI / "SettingsPage.qml").read_text()
+        self.assertIn("AccountSettings", settings)
+        page = (UI / "AccountSettings.qml").read_text()
         self.assertIn('text: "Harcamayı sıfırdan say"', page)
         self.assertIn("backend.acceptUnknownOpenAiSpend()", page)
         self.assertIn("«Harcamayı sıfırdan say»", (UI.parent / "providers/openai_api.py").read_text())
@@ -623,7 +625,9 @@ class ThresholdTests(Temp):
 
 class LearningSettingsTests(Temp):
     def test_every_switch_on_the_page_is_saved_shown_and_kept(self):
-        page = (UI / "SettingsPage.qml").read_text()
+        settings = (UI / "SettingsPage.qml").read_text()
+        self.assertIn("LearningPerformanceSettings", settings)
+        page = (UI / "LearningPerformanceSettings.qml").read_text()
         names = list(dict.fromkeys(re.findall(r'_updateLearningPerfSetting\("(\w+)"', page)))
         self.assertEqual(len(names), 9)
         prefs = Preferences(self.dir / "profil")

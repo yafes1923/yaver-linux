@@ -81,11 +81,6 @@ fi
 
 # 3. KDE menü, otomatik başlatma, kullanıcı bağlantısı, D-Bus ve tüm boyutlardaki simge kayıtlarını kaldır
 rm -f "$YAVER_DATA_HOME/applications/yaver-linux.desktop"
-if [[ "${YAVER_ISOLATED_TEST:-0}" != "1" ]]; then
-  MASAUSTU="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
-  if [[ -n "$MASAUSTU" ]]; then rm -f "$MASAUSTU/yaver-linux.desktop"; fi
-  rm -f "$YAVER_DATA_HOME/yaver-linux/masaustu-kisayolu.eklendi"
-fi
 rm -f "$YAVER_CONFIG_HOME/autostart/yaver-linux.desktop"
 rm -f "$YAVER_CONFIG_HOME/autostart"/yaver-linux-*.desktop
 rm -f "$YAVER_DATA_HOME/icons/hicolor/scalable/apps/yaver-linux.svg"

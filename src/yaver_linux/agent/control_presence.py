@@ -195,14 +195,16 @@ class _Link:
     def __init__(self, on_samples: Callable[[list], str], *, qml: str = _QML, caption: str = CAPTION,
                  extra: dict[str, Any] | None = None):
         from PySide6.QtCore import ClassInfo, QObject, Slot
-        from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+        from PySide6.QtDBus import QDBusConnection, QDBusMessage
+
+        from ..dbus_wait import Remote, service_owner
 
         self.name = "yaverpresence" + uuid.uuid4().hex
         self.bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, self.name)
         if not self.bus.isConnected():
             raise RuntimeError("session bus unavailable")
         token = uuid.uuid4().hex
-        owner = self.bus.interface().serviceOwner(KWIN).value()
+        owner = service_owner(self.bus, KWIN)
 
         @ClassInfo(**{"D-Bus Interface": INTERFACE})
         class Receiver(QObject):
@@ -218,8 +220,7 @@ class _Link:
 
         self.receiver = Receiver()
         self.path = "/YaverPresence" + token
-        self.scripting = QDBusInterface(KWIN, "/Scripting", "org.kde.kwin.Scripting", self.bus)
-        self.scripting.setTimeout(1500)
+        self.scripting = Remote(self.bus, KWIN, "/Scripting", "org.kde.kwin.Scripting", 1500)
         self.dir = ""
         self.plugin = self.name
         try:
@@ -237,7 +238,7 @@ class _Link:
                     loaded = self.scripting.call("loadDeclarativeScript", str(script), self.plugin).arguments()
                     if not loaded or type(loaded[0]) is not int or loaded[0] < 0:
                         raise RuntimeError("KWin script unavailable")
-                    QDBusInterface(KWIN, f"/Scripting/Script{loaded[0]}", "org.kde.kwin.Script", self.bus).call("run")
+                    Remote(self.bus, KWIN, f"/Scripting/Script{loaded[0]}", "org.kde.kwin.Script").call("run")
                 try:
                     kwin_native.snapshot()
                     # Another program's script may have shifted the numbering. Yaver reads on regardless, but other
@@ -254,10 +255,10 @@ class _Link:
             raise
 
     def close(self) -> None:
-        from PySide6.QtDBus import QDBusConnection
+        from ..dbus_wait import close_bus
         self.scripting.call("unloadScript", self.plugin)
         self.bus.unregisterObject(self.path)
-        QDBusConnection.disconnectFromBus(self.name)
+        close_bus(self.name, self.receiver)
         if self.dir:
             (Path(self.dir) / "presence.qml").unlink(missing_ok=True)
             try:

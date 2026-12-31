@@ -1300,6 +1300,13 @@ class AuthorizationEngine:
             req.desktop_service.named_loopback = loopback_pages_named(effective_query)
         banned, ban_reason = self.owner_ban(cap, params, conversation_id=cid, instruction=str(effective_query or ""), spec=spec, said_at=req.said_at)
         if banned == "hard":
+            if cap in _STRICT_PACKAGE_DENY_CAPS and not _has_positive_package_intent(cap, effective_query):
+                return _finish(
+                    "deny",
+                    "package_not_requested",
+                    f"capability={cap} source=model not requested in turn",
+                    f"Bu paket işlemi bu görevde istenmedi; yürütülmedi ve onay kartı açılmadı. {ban_reason}",
+                )
             return _finish("deny", "owner_prohibited", f"owner ban stands against capability={cap}", ban_reason)
         refusal = clipboard_refusal(acted, acted_params, effective_query, getattr(backend, "own_copy_ready", None) or (lambda: False))
         if refusal:

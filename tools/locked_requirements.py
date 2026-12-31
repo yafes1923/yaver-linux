@@ -46,6 +46,12 @@ def _release(version: str) -> tuple[int, ...]:
     return tuple(int(p) for p in m.group(0).split(".")) if m else ()
 
 
+def _place(version: str) -> tuple[tuple[int, ...], int]:
+    """Where it stands: a pre-release comes before its own number, a post-release after it."""
+    rest = version.partition("+")[0][len(".".join(map(str, _release(version)))):]
+    return _release(version), 1 if "post" in rest else -1 if re.search(r"dev|a|b|rc", rest) else 0
+
+
 def _installed(name: str, prefix: Path) -> str:
     """Version inside this environment only; distribution packages seen through --system-site-packages do not count."""
     try:
@@ -68,7 +74,7 @@ def select(extras: list[str], *, lock_dir: Path = LOCK_DIR, installed=None) -> l
     for key, (version, block) in sorted(merged.items()):
         name = key.partition("|")[0]
         have = look(name)
-        if have and (name in KEEP_INSTALLED or _release(have) >= _release(version)):
+        if have and (name in KEEP_INSTALLED or _place(have) >= _place(version)):
             continue  # same, or already moved forward by the verified in-app component updater
         lines.append(block)
     return lines

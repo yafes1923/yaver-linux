@@ -19,6 +19,8 @@ import time
 from typing import Any, Callable
 import zlib
 
+from .db_recovery import connect_readonly
+
 ARCHIVE = "record-archive.sqlite3"
 MARK = ".record-sweep"
 EVERY_S = 24 * 3600.0
@@ -90,6 +92,7 @@ RECORDS: dict[str, tuple[str, str]] = {
     "probe": (FIXED, "written and deleted by the setup check"),
     "events": (BOUND, "500"),
     "records": (OWNER, "the archive of this module"),
+    "yaver_recovery": (LEDGER, "one row per recovery of a broken database; removed when backups are deleted"),
 }
 
 
@@ -202,7 +205,7 @@ class RecordArchive:
             if (db := self._open(move.files)) is None:
                 continue
             try:
-                with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
+                with closing(connect_readonly(db, timeout=2.0)) as conn:
                     what, values = self._over(move, now)
                     out[move.table] = int(conn.execute(f"SELECT COUNT(*) {what}", values).fetchone()[0])
             except sqlite3.Error:

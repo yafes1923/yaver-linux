@@ -2,7 +2,7 @@ import QtQuick
 QtObject {
     // Three palettes: Obsidian Black (default; calm near-black surfaces, cyan accent), Classic Blue (the original
     // palette) and Kumtaşı / Sandstone (original light theme: sand-paper surfaces, navy ink, terracotta accent).
-    readonly property string name: (typeof backend !== "undefined" && backend !== null) ? backend.themeName : "obsidian"
+    readonly property string name: (typeof backend !== "undefined" && backend !== null && typeof backend.themeName === "string") ? backend.themeName : "obsidian"
     readonly property bool sandstone: name === "sandstone"
     readonly property bool light: sandstone
     // Kept for existing components: "obsidian" means a theme-derived palette (every theme but Classic Blue).

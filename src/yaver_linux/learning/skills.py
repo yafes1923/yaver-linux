@@ -628,11 +628,15 @@ class SkillCompiler:
         }
 
     def list_skills(self, *, only_active: bool = False, include_bundled: bool = False) -> list[dict[str, Any]]:
+        if getattr(self.store, "_closed", False):
+            return []
         sql = "SELECT * FROM learned_skills WHERE provider_origin <> 'bundled_evolved'"
         if only_active:
             sql += " AND status = 'active'"
         sql += " ORDER BY updated_at DESC"
         with self.store._lock:
+            if getattr(self.store, "_closed", False):
+                return []
             rows = self.store._conn.execute(sql).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:

@@ -10,6 +10,7 @@ import subprocess
 import time
 from typing import Any
 
+from .. import dbus_wait
 from ..security import PolicyError, require_normal_user
 from .contracts import CapabilitySpec, RiskLevel
 from .registry import CapabilityRegistry
@@ -42,11 +43,11 @@ class MprisMediaService:
         bus = self._bus()
         if not bus.isConnected():
             return []
-        rep = bus.call(
-            QDBusMessage.createMethodCall(
+        rep = dbus_wait.call(
+            bus, QDBusMessage.createMethodCall(
                 "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames"
             ),
-            timeout=1500,
+            1500,
         )
         if rep.type() == QDBusMessage.MessageType.ErrorMessage or not rep.arguments():
             return []
@@ -57,7 +58,7 @@ class MprisMediaService:
         bus = self._bus()
         msg = QDBusMessage.createMethodCall(service, self.OBJ_PATH, self.PROPS_IFACE, "Get")
         msg.setArguments([iface, prop])
-        rep = bus.call(msg, timeout=1500)
+        rep = dbus_wait.call(bus, msg, 1500)
         if rep.type() == QDBusMessage.MessageType.ErrorMessage or not rep.arguments():
             return None
         return _unwrap_dbus(rep.arguments()[0])
@@ -204,7 +205,7 @@ class MprisMediaService:
         from PySide6.QtDBus import QDBusMessage
         bus = self._bus()
         msg = QDBusMessage.createMethodCall(target["service"], self.OBJ_PATH, self.PLAYER_IFACE, method)
-        rep = bus.call(msg, timeout=2000)
+        rep = dbus_wait.call(bus, msg, 2000)
         if rep.type() == QDBusMessage.MessageType.ErrorMessage:
             return {
                 "ok": False,

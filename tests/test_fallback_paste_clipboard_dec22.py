@@ -153,7 +153,8 @@ class FallbackPasteTests(unittest.TestCase):
 
         def run(argv, **kw):
             if "--list-types" in argv:
-                return subprocess.CompletedProcess(argv, 0, b"text/plain;charset=utf-8\nx-kde-passwordManagerHint\n")
+                return subprocess.CompletedProcess(
+                    argv, 0, b"text/plain;charset=utf-8\n" + (b"x-kde-passwordManagerHint\n" if self.clip == "PAROLA-SENTETIK" else b""))
             if argv[0] == "wl-paste" and self.clip == "PAROLA-SENTETIK":
                 read.append(argv)
             return plain(argv, **kw)
@@ -171,7 +172,8 @@ class FallbackPasteTests(unittest.TestCase):
     def test_a_password_copied_between_two_pastes_is_not_touched(self):
         def run(argv, **kw):
             if "--list-types" in argv:
-                return subprocess.CompletedProcess(argv, 0, b"text/plain;charset=utf-8\nx-kde-passwordManagerHint\n")
+                return subprocess.CompletedProcess(
+                    argv, 0, b"text/plain;charset=utf-8\n" + (b"x-kde-passwordManagerHint\n" if self.clip == "PAROLA-SENTETIK" else b""))
             return plain(argv, **kw)
         plain = self._run
         self.portal.focused_target = lambda *_a, **_k: {"window_id": 1}

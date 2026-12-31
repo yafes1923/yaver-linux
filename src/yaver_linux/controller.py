@@ -15,7 +15,8 @@ import threading
 import time
 from copy import deepcopy
 from pathlib import Path
-from PySide6.QtCore import QCoreApplication, QObject, Property, Signal, Slot, QThread, QTimer, Qt
+from typing import Any
+from PySide6.QtCore import QCoreApplication, QObject, Property, Signal, Slot, QThread, QTimer, Qt, QProcess
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtCore import QUrl
 
@@ -2273,7 +2274,7 @@ class Controller(QObject):
         simple_visual = self._is_simple_visual_question(self._turn_query)
         target_detail = 'fast' if simple_visual else 'balanced'
         t_cap0 = time.monotonic()
-        if hasattr(portal, 'latest_frame'):
+        if hasattr(portal, 'latest_frame') and not callable(getattr(portal, 'paint_secrets', None)):  # else its own thread paints secrets over
             live = portal.latest_frame(max_age_s=0.9, wait_timeout_s=0.15)
             if live is not None:
                 try:

@@ -17,6 +17,7 @@ from ..paths import project_root as _yaver_root
 import stat
 import ctypes
 import ctypes.util
+import json
 import os
 from pathlib import Path
 import queue

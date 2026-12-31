@@ -246,7 +246,11 @@ class LearningCenterBridge(QObject):
         self._auto_resume_timer.timeout.connect(self._on_auto_resume_tick)
 
         self._sync_auto_resume_timer()
-        QTimer.singleShot(450, self, self._deferred_hydrate)
+        self._hydrate_timer = QTimer(self)
+        self._hydrate_timer.setSingleShot(True)
+        self._hydrate_timer.setInterval(450)
+        self._hydrate_timer.timeout.connect(self._deferred_hydrate)
+        self._hydrate_timer.start()
 
     @property
     def maintenance(self):
@@ -260,21 +264,29 @@ class LearningCenterBridge(QObject):
         self._maintenance = value
 
     def _ensure_hydrated(self) -> None:
-        if not self._hydrated and not self._closed:
+        if not self._hydrated and not self._closed and not getattr(self.store, "_closed", False) and not self._behind:
             self._cache_refresh()
             self._unannounced = True
 
     def _deferred_hydrate(self) -> None:
-        if not self._closed and not self._hydrated:
+        if self._closed or getattr(self.store, "_closed", False) or self._hydrated:
+            return
+        try:
             self._cache_refresh()
+        except sqlite3.ProgrammingError:
+            return
+        if not self._closed and not getattr(self.store, "_closed", False):
             self.changed.emit()
 
     def close(self) -> None:
         self._closed = True
-        try:
-            self._auto_resume_timer.stop()
-        except Exception:
-            pass
+        for timer_attr in ("_hydrate_timer", "_auto_resume_timer"):
+            timer = getattr(self, timer_attr, None)
+            if timer is not None:
+                try:
+                    timer.stop()
+                except Exception:
+                    pass
 
     def _sync_auto_resume_timer(self) -> None:
         if self._closed:
@@ -375,6 +387,8 @@ class LearningCenterBridge(QObject):
 
     def _cache_refresh(self) -> None:
         """Everything the Learning Centre shows. Half a second of work, so it runs for a page that is open, not after every answer."""
+        if self._closed or getattr(self.store, "_closed", False):
+            return
         self._hydrated = True
         self._behind = False
         self._refresh_content()

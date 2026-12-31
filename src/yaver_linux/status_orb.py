@@ -493,7 +493,8 @@ class KWinOrbPlacement(QObject):
             self._connect()
 
     def _connect(self) -> None:
-        from PySide6.QtDBus import QDBusConnection, QDBusInterface
+        from PySide6.QtDBus import QDBusConnection
+        from .dbus_wait import Remote
         name = "yaverstatusorb" + uuid.uuid4().hex[:12]
         bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, name)
         if not bus.isConnected() or not bus.registerObject(
@@ -503,8 +504,7 @@ class KWinOrbPlacement(QObject):
         self._bus_name = name
         self._bus = bus
         self._service = bus.baseService()
-        self._iface = QDBusInterface("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", bus)
-        self._iface.setTimeout(900)
+        self._iface = Remote(bus, "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", 900)
         self._remove_orphans()
 
     def _remove_orphans(self) -> None:
@@ -520,10 +520,8 @@ class KWinOrbPlacement(QObject):
                 pass
 
     def _start_script(self, script_id: int) -> None:
-        from PySide6.QtDBus import QDBusInterface
-        script = QDBusInterface("org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script", self._bus)
-        script.setTimeout(900)
-        script.call("run")
+        from .dbus_wait import Remote
+        Remote(self._bus, "org.kde.KWin", f"/Scripting/Script{script_id}", "org.kde.kwin.Script", 900).call("run")
 
     def _run(self, kind: str, request: dict) -> bool:
         if not self.available or self._iface is None:
@@ -662,9 +660,9 @@ class KWinOrbPlacement(QObject):
                 pass
         self._script_paths.clear()
         if self._bus is not None:
-            from PySide6.QtDBus import QDBusConnection
+            from .dbus_wait import close_bus
             self._bus.unregisterObject("/YaverStatusOrb")
-            QDBusConnection.disconnectFromBus(self._bus_name)
+            close_bus(self._bus_name, self._receipt)
             self._bus = None
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()

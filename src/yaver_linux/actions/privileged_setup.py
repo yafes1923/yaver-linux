@@ -9,6 +9,8 @@ Closed operation set, no shell, no caller-supplied code:
 """
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -19,7 +21,18 @@ import sys
 import tarfile
 import tempfile
 
-from . import install_guardian_access_monitor as access
+try:
+    access = importlib.import_module(".install_guardian_access_monitor", __package__)
+except ImportError:
+    from ..paths import project_root
+    _access_spec = importlib.util.spec_from_file_location(
+        "install_guardian_access_monitor",
+        project_root() / "tools" / "install_guardian_access_monitor.py",
+    )
+    if _access_spec is None or _access_spec.loader is None:
+        raise
+    access = importlib.util.module_from_spec(_access_spec)
+    _access_spec.loader.exec_module(access)
 from .native_alpm import YAVER_HELPER_PACKAGE, YAVER_HELPER_REPO, YAVER_HELPER_REPO_DIR, check_helper_repository, trusted_system_path
 
 HELPER_DIR = Path("/usr/lib/yaver-linux")
@@ -49,8 +62,13 @@ def refuse_older(package: str, *, run=_run) -> None:
     installed = run(["/usr/bin/pacman", "-Q", YAVER_HELPER_PACKAGE], timeout=20)
     if installed.returncode != 0:
         return  # the first one
-    offered = run(["/usr/bin/pacman", "-Sp", "--print-format", "%v", package], timeout=60)
-    new, old = offered.stdout.strip(), (installed.stdout.split() or [""])[-1]
+    if package.startswith("/"):
+        offered = run(["/usr/bin/pacman", "-Qp", package], timeout=60)
+        new = (offered.stdout.split() or [""])[-1]
+    else:
+        offered = run(["/usr/bin/pacman", "-Sp", "--print-format", "%v", package], timeout=60)
+        new = offered.stdout.strip()
+    old = (installed.stdout.split() or [""])[-1]
     order = run(["/usr/bin/vercmp", new, old], timeout=20).stdout.strip() if offered.returncode == 0 and new and old else ""
     if order not in ("0", "1"):
         raise SetupError(f"Depodaki yardımcı sürümü ({new or 'okunamadı'}) kurulu olandan ({old or 'okunamadı'}) yeni değil; kurulmadı.")

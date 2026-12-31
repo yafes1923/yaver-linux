@@ -55,6 +55,9 @@ class LockFileTests(unittest.TestCase):
             (Path(tmp) / "cekirdek.txt").write_text(f"playwright==2.0 \\\n    {digest}\n")
             self.assertEqual(lock.select([], lock_dir=Path(tmp), installed=lambda _n: "1.0"), [])
             self.assertEqual(len(lock.select([], lock_dir=Path(tmp), installed=lambda _n: "")), 1)
+            for have, wanted in (("2.0rc1", 1), ("2.0.dev3", 1), ("2.0.post1", 0), ("2.0", 0), ("2.0+yerel", 0), ("2.0.1", 0)):  # before it is older, after it is newer
+                (Path(tmp) / "cekirdek.txt").write_text(f"bir==2.0 \\\n    {digest}\n")
+                self.assertEqual(len(lock.select([], lock_dir=Path(tmp), installed=lambda _n, h=have: h)), wanted, have)
         with self.assertRaises(SystemExit):
             lock.select(["bilinmeyen"])
 

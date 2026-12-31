@@ -141,18 +141,16 @@ class _Channel:
 
     def __init__(self):
         global _RECEIVER_CLS
-        from PySide6.QtDBus import QDBusConnection, QDBusInterface
+        from PySide6.QtDBus import QDBusConnection
+        from ..dbus_wait import Remote
         if _RECEIVER_CLS is None:
             _RECEIVER_CLS = _make_receiver_class()
         self.name = "yavernative" + uuid.uuid4().hex
         self.bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, self.name)
         if not self.bus.isConnected():
             raise NativeUnavailable("session bus unavailable")
-        self.scripting = QDBusInterface(KWIN, "/Scripting", "org.kde.kwin.Scripting", self.bus)
-        self.lock = QDBusInterface("org.freedesktop.ScreenSaver", "/ScreenSaver",
-                                   "org.freedesktop.ScreenSaver", self.bus)
-        for iface in (self.scripting, self.lock):
-            iface.setTimeout(700)
+        self.scripting = Remote(self.bus, KWIN, "/Scripting", "org.kde.kwin.Scripting", 700)
+        self.lock = Remote(self.bus, "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", 700)
         self.path = "/YaverNative" + uuid.uuid4().hex
         self.receiver = _RECEIVER_CLS()
         if not self.bus.registerObject(self.path, self.receiver,
@@ -164,11 +162,11 @@ class _Channel:
         self.pad, self.pad_at = 0, 0.0  # placeholder scripts needed to reach an unused KWin script number
 
     def close(self):
-        from PySide6.QtDBus import QDBusConnection
+        from ..dbus_wait import close_bus
         try:
             self.bus.unregisterObject(self.path)
         finally:
-            QDBusConnection.disconnectFromBus(self.name)
+            close_bus(self.name, self.receiver)
             for p in Path(self.dir).glob("*"):
                 p.unlink(missing_ok=True)
             os.rmdir(self.dir)
@@ -176,10 +174,11 @@ class _Channel:
     def run(self, body: str, extra: dict[str, Any]) -> Any:
         global _shifted
         from PySide6.QtCore import QTimer
-        from PySide6.QtDBus import QDBus, QDBusMessage
+        from PySide6.QtDBus import QDBusMessage
+        from ..dbus_wait import call, service_owner
         if self.lock.call("GetActive").arguments() != [False]:
             raise LockedSession("session locked")
-        owner = self.bus.interface().serviceOwner(KWIN).value()
+        owner = service_owner(self.bus, KWIN, 700)
         if not owner:
             raise NativeUnavailable("KWin not on bus")
         token = uuid.uuid4().hex
@@ -202,8 +201,8 @@ class _Channel:
         def attempt(number: int, wait_ms: int) -> bool:
             # A QDBusInterface would introspect the new object first, under Qt's 25 s default timeout:
             # one late answer then blocked every later window read (2026-12-20).
-            self.bus.call(QDBusMessage.createMethodCall(
-                KWIN, f"/Scripting/Script{number}", "org.kde.kwin.Script", "run"), QDBus.CallMode.Block, 700)
+            call(self.bus, QDBusMessage.createMethodCall(
+                KWIN, f"/Scripting/Script{number}", "org.kde.kwin.Script", "run"), 700)
             if not rec.done:
                 timer = QTimer()
                 timer.setSingleShot(True)

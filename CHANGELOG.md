@@ -4,7 +4,6 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 ## [Yayınlanmadı]
 
-- **Masaüstü kısayolu:** Yaver artık uygulama menüsünün yanında masaüstünde de görünür. Kısayol bir kez eklenir; silersen geri gelmez.
 - **Arayüz:** Işık tasarımı, yazılı karşılama ana sayfası, bölünmüş Ayarlar ve Sağlık sayfaları, Ctrl+K komut paleti, klavye ve erişilebilirlik iyileştirmeleri.
 - **Kalıcı yasaklar:** "Bunu bir daha yapma" dediğin iş yeni sohbette de, paket kurarken de, uygulama açarken de geçerlidir. Ayarlar'da listelenir.
 - **Gizlilik ve geri alma:** Kayıt saklama süreleri, "hepsini sil", işlem günlüğü ve değiştirilen dosyaları güvenle geri alma.

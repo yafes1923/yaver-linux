@@ -461,10 +461,12 @@ _ASKS_DELETE_RE = re.compile(r"(?i)\b(?:sil(?!ent|ik|ah)\w*|kald[ıi]r\w*|temizl
 
 def _pressed_boundary(p: dict[str, Any], seen: dict[str, Any] | None, now: str) -> Boundary | None:
     """A desktop button that buys or deletes, by the name it is pressed with or the words read on it."""
-    names = [visible_text(v) for v in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if v]
+    names = [visible_text(v) for raw in (p.get("target_text"), p.get("name"), p.get("purpose"), (seen or {}).get("label")) if raw
+             for v in dict.fromkeys((raw, re.sub(r"(?<=[^\W\d_])1(?=[^\W\d_])", "i", str(raw))))]  # "S1l": the digit may stand for l or i
     if any(_DESKTOP_BUY_RE.fullmatch(n) for n in names):
         return Boundary("purchase", "Satın alma veya ödeme düğmesi; onayın gerekiyor.")
-    if any(_DESKTOP_DELETE_RE.fullmatch(n) for n in names) and (not _ASKS_DELETE_RE.search(now) or _DELETE_FORBIDDEN_RE.search(now)):
+    if any(_DESKTOP_DELETE_RE.fullmatch(n) or (_DELETE_OBJECT_RE.fullmatch(n) and not _CLEARS_FIELD_RE.fullmatch(re.sub(r"(?i)^\s*adres\s+", "", n))) for n in names) and (
+            not _ASKS_DELETE_RE.search(now) or _DELETE_FORBIDDEN_RE.search(now)):
         return Boundary("irreversible", "Silme düğmesi; istediğin işte silme geçmiyor, onayın gerekiyor.")
     return None
 

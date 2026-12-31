@@ -382,11 +382,12 @@ def suggest_alternative_method(
         norm_kind == "not_found"
         or re.search(r"kurulu değil|yüklü değil|command not found|no module named", str(error_text or ""), re.I)
     ):
-        missing_note = (
-            "Eksik araç/program nedeniyle görevi bırakma: önce kurulu güvenli alternatif araçları değerlendir; "
-            "kurulum gerekecekse önce güvenlik/bağımlılık denetimi (`packages.discover_sources`) ve kullanıcı onayı (`packages.prepare_install`) al."
-        )
-        suggestion_tr = f"{suggestion_tr} {missing_note}".strip()
+        if not missing_program(error_text):
+            missing_note = (
+                "Eksik araç/program nedeniyle görevi bırakma: önce kurulu güvenli alternatif araçları değerlendir; "
+                "kurulum gerekecekse önce güvenlik/bağımlılık denetimi (`packages.discover_sources`) ve kullanıcı onayı (`packages.prepare_install`) al."
+            )
+            suggestion_tr = f"{suggestion_tr} {missing_note}".strip()
         for pkg_alt in ("packages.discover_sources", "system.inspect_executable"):
             if pkg_alt not in tried and pkg_alt not in candidates:
                 candidates.append(pkg_alt)

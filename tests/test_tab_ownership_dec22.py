@@ -232,11 +232,11 @@ class Review(unittest.TestCase):
         self.b.page_opened(7, PAGE, "techolay.net")
         self.front["title"] = "Sonradan gelen başlık - Brave"
         self.assertTrue(self.capture()["ok"])
-        self.assertEqual(self.boxes, [(0, 540, 800, 72)])  # x, y, width, height on the second monitor
+        self.assertEqual(self.boxes, [(0, 540, 800, 72)] * 2)  # x, y, width, height on the second monitor; looked at twice (see LateAddressTests)
         self.assertTrue(self.b._own_tab.owns(self.front))
         self.front.update(title=CHAT, bounds={"x": 0, "y": 500, "width": 800, "height": 500})  # on the other monitor
         self.assertEqual(self.capture()["error"], t.OUTSIDE_TR)
-        self.assertEqual(len(self.boxes), 1)  # nothing was read instead of it
+        self.assertEqual(len(self.boxes), 2)  # nothing was read instead of it
         self.front.update(bounds={"x": 1920, "y": 0, "width": 800, "height": 500})
         self.words = ["chatgpt.com/c/1", "techolay.net/konu"]
         self.assertEqual(self.capture()["error"], t.OUTSIDE_TR)
@@ -316,6 +316,26 @@ class Review(unittest.TestCase):
 
     def test_sites_with_turkish_letters(self):
         self.assertEqual(t.host_in(["örnek.com.tr/konu"]), t._site("xn--rnek-4qa.com.tr"))
+
+
+class LateAddressTests(unittest.TestCase):
+    """The title of the user's tab is there before its address is painted (2026-12-28)."""
+
+    def words(self, *looks):
+        from yaver_linux.agent.desktop_backend import DesktopBackendAdapter
+        b, left = DesktopBackendAdapter.__new__(DesktopBackendAdapter), list(looks)
+        b.ADDRESS_WAIT_S = 0.01
+        b._address_look = lambda _w: [left.pop(0)] if left else []
+        return b._address_words({"window_id": 1, "title": "Özel"}), len(left)
+
+    def test_the_address_of_the_page_before_does_not_count(self):
+        self.assertEqual(self.words("gorev.org/a", "ozel.org/b", "ozel.org/b"), (["ozel.org/b"], 0))
+        self.assertEqual(self.words("gorev.org/a", "", "gorev.org/a"), ([], 1))
+        self.assertEqual(self.words("a.org", "b.org", "c.org"), ([], 0))
+
+    def test_an_address_that_stays_counts(self):
+        self.assertEqual(self.words("gorev.org/a", "gorev.org/a", "x.org"), (["gorev.org/a"], 1))
+        self.assertEqual(self.words(""), ([], 0))
 
 
 if __name__ == "__main__":

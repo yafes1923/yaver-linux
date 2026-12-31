@@ -103,7 +103,7 @@ SurfaceCard {
                         }
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                            color: theme.muted; font.pixelSize: 11
+                            color: theme.muted; font.pixelSize: 12
                             text: row.modelData.detail
                         }
                     }

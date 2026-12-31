@@ -142,6 +142,39 @@ def visible_name(name: str) -> str:
     return _ROLE_WORD_RE.sub("", plain).strip().strip("“”\"'‘’").strip() or plain
 
 
+def _page_title(window: dict[str, Any]) -> str:
+    """A page's title without the counters and marks that change while it stays open."""
+    return re.sub(r"^\s*(?:\(\d+\+?\)|[*•●])\s*", "", str(window.get("title") or "")).strip()
+
+
+_MIXED_UP = str.maketrans("0158|!", "oissii")
+
+
+def _plain_word(text: str) -> str:
+    return "".join(ch for ch in unicodedata.normalize("NFKD", str(text or "").casefold()) if not unicodedata.combining(ch)).replace("ı", "i")
+
+
+def _misread(seen: str, judged: str) -> bool:
+    """The same word with the reader's slips: look-alike signs, and one other letter in five. A letter more or less is another word:
+    "Unpublish", "Yayımlama" and "Play" are not what "Publish", "Yayımla" and "Pay" were allowed for."""
+    a, b = (_plain_word(t).translate(_MIXED_UP).replace("l", "i") for t in (seen, judged))
+    return a == b or len(a) == len(b) and sum(x != y for x, y in zip(a, b)) <= len(b) // 5
+
+
+def other_button(seen: dict[str, Any], judged: str) -> bool:
+    """What stands there now is not the button that was judged under this name."""
+    if not isinstance(seen, dict) or seen.get("unreadable"):
+        return True
+    from .boundaries import _pressed_boundary, _seen_boundary, visible_text
+    raw_lbl = seen.get("button") if isinstance(seen.get("button"), str) and seen.get("button") else seen.get("label")
+    real = visible_text(raw_lbl).strip()
+    if not real:
+        return True
+    then = _seen_boundary({**seen, "label": judged, "unreadable": False}, "") or _pressed_boundary({"target_text": judged}, None, "")
+    now = _seen_boundary(seen, "") or _pressed_boundary({}, seen, "")
+    return then is None or (now is not None and then.kind != now.kind) or not _misread(real, judged)
+
+
 def _plain_letters(text: Any) -> str:
     """Lower case without marks, one character for one: the recognizer reads "Yayımla" as "Yayimla" or "degil" for "değil"."""
     out = []
@@ -273,6 +306,8 @@ class DesktopBackendAdapter:
         self.atspi_bridge = atspi_bridge
         self.window_bridge = window_bridge
         self.portal_session = portal_session
+        if portal_session is not None and hasattr(type(portal_session), "capture_async"):
+            portal_session.paint_secrets = self.paint_secrets  # its pictures go to a model without passing here
         self.portal_input = portal_input
         self.enable_mcp = enable_mcp
         self._on_gui = gui_invoke or (lambda fn: fn())
@@ -309,6 +344,9 @@ class DesktopBackendAdapter:
         self._entry_kind: str = ""  # field the caret is in, when known: search | title | message
         self._entry_click: dict[str, Any] | None = None
         self._entry_where: tuple[Any, str] = (None, "")
+        self._typed_text: dict[int, str] = {}
+        self._typed_pages: dict[int, tuple[str, float]] = {}
+        self._typed_titles: dict[int, dict[str, bool]] = {}
         self.lookup_turn = False  # the current request only looks something up; set where the call is authorized
         self._last_target_window_id: int | None = None
         self._last_observed_window_title: dict[int, str] = {}
@@ -546,8 +584,8 @@ class DesktopBackendAdapter:
             return None
         seen = sorted((w for w in windows if not (w.get("minimized") or w.get("hidden") or w.get("kwin_hidden"))
                        and w.get("on_this_desktop", True) and isinstance(w.get("bounds"), dict)), key=lambda w: w.get("stacking", -1))
-        from PySide6.QtCore import QBuffer, QIODevice, QRect
-        from PySide6.QtGui import QImage, QPainter, QRegion
+        from PySide6.QtCore import QRect
+        from PySide6.QtGui import QRegion
         cover = QRegion()
         for w in seen:  # from the back to the front: what stands over a hidden window stays visible
             b = QRect(*(int(w["bounds"].get(k) or 0) for k in ("x", "y", "width", "height")))
@@ -559,20 +597,99 @@ class DesktopBackendAdapter:
         cover = cover.intersected(QRegion(QRect(*monitor_pos, *size))) if logical_size else cover
         if cover.isEmpty():
             return raw
-        snap = self._decode_frame_snapshot(raw, need_qimage=True)
-        if not snap.get("ok") or snap.get("qimage") is None or not logical_size:
+        return self._painted(raw, [(r.x(), r.y(), r.width(), r.height()) for r in cover], logical_size, monitor_pos, 0xFF606060)
+
+    def _painted(self, raw: bytes, places, logical_size, monitor_pos, colour: int) -> bytes | None:
+        """The picture with these places of the desktop (x, y, width, height) painted over, in the format it had."""
+        from PySide6.QtCore import QBuffer, QIODevice
+        from PySide6.QtGui import QImage, QPainter
+        image = QImage.fromData(raw)
+        if image.isNull() or not logical_size:
             return None
-        image = snap["qimage"].copy()
-        kx, ky = image.width() / size[0], image.height() / size[1]
+        kx, ky = image.width() / logical_size[0], image.height() / logical_size[1]
         painter = QPainter(image)
-        for r in cover:
-            painter.fillRect(int((r.x() - monitor_pos[0]) * kx), int((r.y() - monitor_pos[1]) * ky),
-                             math.ceil(r.width() * kx) + 1, math.ceil(r.height() * ky) + 1, 0xFF606060)
+        for x, y, w, h in places:
+            painter.fillRect(int((x - monitor_pos[0]) * kx), int((y - monitor_pos[1]) * ky), math.ceil(w * kx) + 1, math.ceil(h * ky) + 1, colour)
         painter.end()
         out = QBuffer()
         out.open(QIODevice.OpenModeFlag.WriteOnly)
-        image.save(out, "PNG" if raw.startswith(b"\x89PNG") else "JPG", -1 if raw.startswith(b"\x89PNG") else 90)
+        kind = "PNG" if raw.startswith(b"\x89PNG") else "BMP" if raw.startswith(b"BM") else "JPG"
+        image.save(out, kind, 90 if kind == "JPG" else -1)
         return bytes(out.data())
+
+    _secret_words: tuple[int, dict, list] = (0, {}, [])  # (window, its place, boxes on the desktop) of the secrets in the words read last
+
+    def note_secrets(self, window: dict[str, Any], lines, *, more: bool = False) -> None:
+        """lines: (x, y, width, height, text) on the desktop, as they were read. Only the places of the secrets among them are kept."""
+        from .secret_areas import words_in
+        number, places = int(window.get("window_id") or 0), words_in(lines)
+        if more and self._secret_words[0] == number:
+            places = [*self._secret_words[2], *places]
+        self._secret_words = number, dict(window.get("bounds") or {}), places[-40:]
+
+    def _secret_places(self, raw: bytes, logical_size, monitor_pos, cancel_event=None) -> list[tuple[int, int, int, int]]:
+        """Password fields of every visible window by the program's own word, and secrets among the words read last in the front one."""
+        from .secret_areas import fields_in, words_in
+        front = (self.focused_window(cancel_event=cancel_event) or {}).get("window") or {}
+        listed, windows = self._list_windows_raw()
+        shown = [w for w in windows if not (w.get("minimized") or w.get("hidden") or w.get("kwin_hidden")) and w.get("on_this_desktop", True)
+                 and isinstance(w.get("bounds"), dict) and "yaver" not in str(w.get("app_id") or "").casefold()] if listed else []
+        shown.sort(key=lambda w: (w.get("window_id") != front.get("window_id"), -w.get("stacking", 0)))
+        found, end = [], time.monotonic() + 1.0
+        for window in shown[:6] or ([front] if front else []):
+            if time.monotonic() > end:
+                break
+            try:
+                found += fields_in(self.atspi_bridge, window, cancel_event)[0]
+            except Exception:
+                continue
+        number, bounds, places = self._secret_words
+        if places and number == front.get("window_id"):
+            if bounds == front.get("bounds") and self._looks_as_read(raw, places, logical_size, monitor_pos):
+                found += places
+            else:  # a secret was read in this window and it has moved: only reading again says where to
+                from .ocr import extract_text_from_png
+                from PySide6.QtGui import QImage
+                image = QImage.fromData(raw)
+                kx, ky = image.width() / logical_size[0], image.height() / logical_size[1]
+                lines = []
+                for item in extract_text_from_png(raw, return_details=True).get("items") or []:
+                    xs, ys = [q[0] for q in item.get("box") or [(0, 0)]], [q[1] for q in item.get("box") or [(0, 0)]]
+                    lines.append((int(min(xs) / kx + monitor_pos[0]), int(min(ys) / ky + monitor_pos[1]), int((max(xs) - min(xs)) / kx),
+                                  int((max(ys) - min(ys)) / ky), str(item.get("text") or "")))
+                found += words_in(lines)
+        return found
+
+    def _looks_as_read(self, raw: bytes, places, logical_size, monitor_pos) -> bool:
+        from PySide6.QtGui import QImage
+        from .screen_diff import gray, same_place
+        look, image = self._shown, QImage.fromData(raw)
+        if look is None or image.isNull():
+            return False
+        now, (left, top), (sx, sy) = gray(image), look.origin, look.scale
+        return now.shape == look.frame.shape and all(same_place(look.frame, now, int((x - left) * sx), int((y - top) * sy), int((x + w - left) * sx),
+                                                                int((y + h - top) * sy)) for x, y, w, h in places)
+
+    def _for_model(self, raw: bytes, logical_size, monitor_pos, *, cancel_event=None) -> bytes:
+        """Every picture that is handed to a model passes here: password fields, card numbers and keys are painted black.
+        The unpainted one is only compared and read in this process."""
+        if not raw or not logical_size:
+            return raw
+        places = self._secret_places(raw, logical_size, monitor_pos or (0, 0), cancel_event)
+        if not places:
+            return raw
+        painted = self._painted(raw, [(x - 3, y - 3, w + 6, h + 6) for x, y, w, h in places], logical_size, monitor_pos or (0, 0), 0xFF000000)
+        if painted is None:
+            raise PolicyError("Ekrandaki gizli alan karartılamadı; görüntü verilmedi.")
+        return painted
+
+    def paint_secrets(self, raw: bytes, *, cancel_event=None) -> bytes:
+        """`_for_model` for a picture of the shared screen that did not come from `_acquire_authorized_raw_frame`."""
+        size, at = getattr(self.portal_input, "_stream_size", None), getattr(self.portal_input, "_stream_position", None)
+        streams = getattr(self.portal_session, "streams", None) or ()
+        props = streams[0][1] if streams and isinstance(streams[0], (list, tuple)) and len(streams[0]) == 2 and isinstance(streams[0][1], dict) else {}
+        size, at = size or props.get("logical_size") or props.get("size"), at or props.get("position") or (0, 0)
+        return self._for_model(raw, tuple(size) if size else None, tuple(at), cancel_event=cancel_event)
 
     def _outside_now(self, raw: bytes, logical_size, monitor_pos, *, cancel_event=None) -> bytes | None:
         """Asked after a picture was taken: the tab in front may have changed while waiting for it. None: do not use it."""
@@ -594,7 +711,23 @@ class DesktopBackendAdapter:
             tabs.seen(window.get("window_id"), window.get("title"))  # a change while the user is at the keyboard is the user's
         return tabs.outside(window, lambda: self._address_words(window))
 
+    ADDRESS_WAIT_S = 0.6
+
     def _address_words(self, window: dict[str, Any]) -> list[str]:
+        """The address that belongs to this title. A browser tells its new title at once and paints the new address later: in between, the
+        user's tab stands under the address of the task's page (2026-12-28). So it counts only when a later picture shows the same site."""
+        from .tab_ownership import host_in
+        before = self._address_look(window)
+        for _ in range(2):
+            if not host_in(before) or not self._sleep_cancelable(self.ADDRESS_WAIT_S, None):
+                return []
+            now = self._address_look(window)
+            if host_in(now) == host_in(before):
+                return now
+            before = now
+        return []
+
+    def _address_look(self, window: dict[str, Any]) -> list[str]:
         """Only for the window in front: behind it the same place of the screen shows another window's address."""
         from .ocr import extract_text_from_png
         from .tab_ownership import ADDRESS_BAND
@@ -2734,7 +2867,8 @@ class DesktopBackendAdapter:
                             f"uygun güvenlik sınırı içinde yeniden aç."
                         )
 
-            prepared = prepare_vision_image(raw_img, detail=detail)
+            given = self._for_model(raw_img, log_size, mon_pos, cancel_event=cancel_event)
+            prepared = prepare_vision_image(given, detail=detail)
             data_url = prepared["data_url"]
             img_w = int(prepared.get("width", 0) or 0)
             img_h = int(prepared.get("height", 0) or 0)
@@ -2822,7 +2956,7 @@ class DesktopBackendAdapter:
                 try:
                     from .visual_perception import inspect_region_from_frame
                     cropped = inspect_region_from_frame(
-                        raw_img,
+                        given,
                         region={
                             "x": float(changed_region["x"]),
                             "y": float(changed_region["y"]),
@@ -2867,7 +3001,7 @@ class DesktopBackendAdapter:
                     ocr_cache_hit = True
                 else:
                     from .ocr import extract_text_from_png
-                    ores = extract_text_from_png(raw_img)
+                    ores = extract_text_from_png(given)
                     if ores.get("ok"):
                         ocr_text = str(ores.get("text") or "")[:3000]
                         ocr_backend = str(ores.get("backend") or "ocr")
@@ -3120,7 +3254,7 @@ class DesktopBackendAdapter:
 
             win_bounds = focused_info.get("bounds") if isinstance(focused_info, dict) else None
             inspected = inspect_region_from_frame(
-                raw_bytes,
+                self._for_model(raw_bytes, log_size, mon_pos, cancel_event=cancel_event),
                 region=region_arg,
                 coordinate_space=coordinate_space,
                 logical_size=log_size,
@@ -3739,7 +3873,7 @@ class DesktopBackendAdapter:
                 if not acquired or raw_png is None:
                     return None, None
             prep = prepare_vision_png(raw_png)
-            return frame_signature(prep), prep
+            return frame_signature(prep), {**prep, "_raw": raw_png}
         except Exception:
             return None, None
 
@@ -4226,7 +4360,8 @@ class DesktopBackendAdapter:
             import base64
             import io
 
-            snap = self._decode_frame_snapshot(frame["raw_bytes"], need_pil=True)
+            given = self._for_model(frame["raw_bytes"], frame.get("logical_size"), frame.get("monitor_pos"), cancel_event=cancel_event)
+            snap = self._decode_frame_snapshot(given, need_pil=True)
             if not snap.get("ok") or snap.get("pil_rgb") is None:
                 return {}
             img = snap["pil_rgb"]
@@ -4608,15 +4743,22 @@ class DesktopBackendAdapter:
         if not SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}"):
             return ""
         kind = self._entry_field(window)
-        if kind in ("search", "find", "message"):
+        ours = self._holds_our_text(window)
+        if kind == "search" and self._entry_click and not ours:
+            ours = self._held_our_text(window) and self._our_text_in_view(window)
+        # The word "search" beside a clicked field is the page's own claim: it does not count where other fields were filled in.
+        if kind in ("find", "message") or (kind == "search" and not (ours and self._entry_click)):
             return ""
-        if kind not in ("title", "comment"):
+        if kind not in ("title", "comment") and not ours:
+            ours = bool(getattr(self, "_typed_text", {}).get(window.get("window_id") or 0)) and self._our_text_in_view(window)
+        if kind not in ("title", "comment") and not ours:
             frame = self._acquire_authorized_raw_frame(fresh=True, cancel_event=cancel_event)
             seen = extract_text_from_png(frame["raw_bytes"], return_details=True).get("items") or [] if frame.get("ok") else []
             lines = [visible_text(i.get("text")) for i in seen]
             if frame.get("ok") and not any(PUBLISH_TEXT_RE.search(line) or _EDITOR_SUBMIT_RE.search(line) for line in lines):
                 return ""
         return ("Enter gönderilmedi: " + ("imleç bir başlık/form alanında" if kind == "title" else "imleç bir yorum/mesaj alanında" if kind == "comment" else
+                "sayfada yazdığın metin duruyor" if ours else
                 "imlecin hangi alanda olduğu bilinmiyor ve sayfada yayımlama düğmesi var") + "; Enter bu formu gönderebilir. Arama için önce "
                 "sitenin arama kutusuna tıkla. Sonraki alana geçmek için tıkla; çok satırlı metni `desktop_type_text` ile tek seferde yaz.")
 
@@ -4641,6 +4783,50 @@ class DesktopBackendAdapter:
         if self._entry_field(window) == "":
             self._entry_kind = "message"
             self._entry_where = (window.get("window_id"), str(window.get("title") or ""))
+
+    def _holds_our_text(self, window: dict[str, Any]) -> bool:
+        """Yaver wrote into this very page (not into its search box) and nothing has replaced the page since."""
+        wid = window.get("window_id")
+        return bool(wid) and _page_title(window) in getattr(self, "_typed_titles", {}).get(wid, ())
+
+    def _held_our_text(self, window: dict[str, Any]) -> bool:
+        """The same window shortly after, under another title: a page can change its own name to look like a new one."""
+        return time.monotonic() - getattr(self, "_typed_pages", {}).get(window.get("window_id") or 0, ("", float("-inf")))[1] < 180
+
+    def _our_text_in_view(self, window: dict[str, Any]) -> bool:
+        """What Yaver wrote still stands in this window, however the page calls itself by now and however long ago it was."""
+        written = {t for line in getattr(self, "_typed_text", {}).get(window.get("window_id") or 0, "").splitlines() if len(t := line.strip().casefold()) >= 3}
+        if not written:
+            return False
+        try:
+            shown = [" ".join(str(i.get("text") or "").casefold().split()) for i in self._read_window(window)[0]]
+        except Exception:
+            return False
+        return any(line == t or (len(line) >= 10 and line in t) or (len(t) >= 10 and t in line) for line in shown for t in written)
+
+    def _note_typed_page(self, app: str, window: dict[str, Any], text: str = "", *, field_known: bool = True) -> None:
+        from .boundaries import SENDING_APPS_RE
+
+        if not hasattr(self, "_typed_text"):
+            self._typed_text = {}
+        if not hasattr(self, "_typed_pages"):
+            self._typed_pages = {}
+        if not hasattr(self, "_typed_titles"):
+            self._typed_titles = {}
+        if wid := window.get("window_id"):
+            if not self._held_our_text(window):
+                self._typed_text.pop(wid, None)
+            whole = f"{self._typed_text.get(wid, '')}{' '.join(text.split())}\n"
+            self._typed_text[wid] = whole[-600:]
+            while len(self._typed_text) > 12:
+                del self._typed_text[next(iter(self._typed_text))]
+        if window.get("window_id") and SENDING_APPS_RE.search(f"{app} {window.get('app_id') or ''} {window.get('wm_class') or ''}") \
+                and (not field_known or self._entry_field(window) not in ("search", "find")):
+            self._typed_pages[window["window_id"]] = _page_title(window), time.monotonic()
+            titles = self._typed_titles.setdefault(window["window_id"], {})
+            titles[_page_title(window)] = True
+            while len(titles) > 12:
+                del titles[next(iter(titles))]
 
     def _read_window(self, window: dict[str, Any], cancel_event=None):
         """(recognised lines, function from image pixels to a rectangle on the desktop, the reading) of a window, read locally."""
@@ -4792,13 +4978,16 @@ class DesktopBackendAdapter:
         except Exception:
             return []
         lines = []
+        raw_lines = []
         for item in items:
             text, box = " ".join(str(item.get("text") or "").split()), item.get("box") or []
             if len(text) < 2 or len(box) < 4 or float(item.get("score") or 1.0) < 0.6:
                 continue
             xs, ys = [p[0] for p in box], [p[1] for p in box]
             x, y, w, h = place(min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys))
+            raw_lines.append((x, y, w, h, text[:160]))
             lines.append((y + h // 2, x + w // 2, text[:160]))
+        self.note_secrets(window, raw_lines)
         lines.sort()
         key, known = window.get("window_id"), getattr(self, "_known_lines", (None, frozenset()))
         self._known_lines = (key, frozenset(t for _y, _x, t in lines))
@@ -4885,16 +5074,94 @@ class DesktopBackendAdapter:
         if p.get("target_text") and "error" not in p:
             # The permission was given for this name. If the text appeared only now, or is part of another button's name
             # ("Gönderi" on "Gönder"), what is there must not be a button that sends, buys or deletes under another name.
-            from .boundaries import _pressed_boundary, _seen_boundary
+            from .boundaries import _pressed_boundary, _seen_boundary, visible_text
             name = str(p["target_text"])
+            asked, judged = getattr(self, "_judged", ("", ""))
             try:
                 seen = self.read_click_target("desktop.click", {k: v for k, v in p.items() if k != "target_text"})
             except Exception:
                 seen = {"label": "", "editor": True, "unreadable": True}
-            if (seen and _seen_boundary(seen, "") is not None and _seen_boundary({**seen, "label": name, "unreadable": False}, "") is None) or (
-                    _pressed_boundary({}, seen, "") is not None and _pressed_boundary({"target_text": name}, None, "") is None):
-                p = {"error": f"“{name}” yerinde başka iş yapan bir düğme var (“{seen.get('label') or 'okunamadı'}”); tıklanmadı. "
+            raw_label = (seen.get("button") if isinstance(seen.get("button"), str) and seen.get("button") else seen.get("label")) if isinstance(seen, dict) else ""
+            has_label = bool(visible_name(visible_text(raw_label)).strip())
+            now_boundary = (_seen_boundary(seen, "") or _pressed_boundary({}, seen, "")) if isinstance(seen, dict) else None
+            if seen and (seen.get("unreadable") or not has_label or now_boundary is not None) and other_button(
+                    seen, judged if judged and asked == name else name):
+                p = {"error": f"“{name}” yerinde başka iş yapan bir düğme var (“{seen.get('button') or seen.get('label') or 'okunamadı'}”); tıklanmadı. "
                               "O düğmeye basmak istiyorsan ekrandaki tam adını target_text olarak ver."}
+        elif "error" not in p:
+            # Raw (x, y) click without target_text: enforce AuthorizationEngine/PermissionGate, target window, and readback checks.
+            input_allowed = getattr(self, "_input_allowed", None)
+            auth_engine = getattr(self, "_auth_engine", None)
+            gate = getattr(self, "_permission_gate", None)
+            if input_allowed is not None and not input_allowed():
+                return {"ok": False, "verified": False, "blocked_by_policy": True,
+                        "error": "Ham koordinat tıklaması için Root modu ve yetki onayı gerekli.",
+                        "summary": "Ham koordinat tıklaması için Root modu ve yetki onayı gerekli."}
+            if input_allowed is None and auth_engine is None and gate is None and not getattr(_HERE, "click_authorized", False):
+                return {"ok": False, "verified": False, "blocked_by_policy": True,
+                        "error": "Ham koordinat tıklaması için AuthorizationEngine/PermissionGate yetkisi gerekli.",
+                        "summary": "Ham koordinat tıklaması için AuthorizationEngine/PermissionGate yetkisi gerekli."}
+            eff_app = self._resolve_target_app(str(p.get("app_id") or "")) if hasattr(self, "_resolve_target_app") else str(p.get("app_id") or "")
+            wid = int(p["window_id"]) if p.get("window_id") is not None else None
+            if not eff_app and wid is None:
+                return {"ok": False, "verified": False, "blocked_by_policy": True,
+                        "error": "Ham koordinat tıklaması için doğrulanabilir hedef uygulama/pencere gerekli.",
+                        "summary": "Ham koordinat tıklaması için doğrulanabilir hedef uygulama/pencere gerekli."}
+            focused_fn = getattr(self, "focused_target", None)
+            win = focused_fn(eff_app, fresh=True, window_id=wid) if callable(focused_fn) else None
+            if not isinstance(win, dict) or not win.get("window_id"):
+                return {"ok": False, "verified": False, "blocked_by_policy": True,
+                        "error": "Ham koordinat tıklaması öncesi hedef pencere doğrulanamadı.",
+                        "summary": "Ham koordinat tıklaması öncesi hedef pencere doğrulanamadı."}
+            if win.get("pid") == os.getpid() or "yaver" in str(win.get("app_id") or win.get("wm_class") or "").casefold():
+                return {"ok": False, "verified": False, "blocked_by_policy": True,
+                        "error": "Yaver penceresine ham koordinat tıklaması yapılamaz.",
+                        "summary": "Yaver penceresine ham koordinat tıklaması yapılamaz."}
+            if (auth_engine is not None or gate is not None) and not getattr(_HERE, "click_authorized", False):
+                from ..security import Mode
+                from .authorization import AuthorizationRequest, engine_for
+                from .contracts import CapabilitySpec, RiskLevel, TrustBoundary
+                eng = auth_engine or engine_for(gate)
+                mode_getter = getattr(self, "_mode_getter", None)
+                mode = mode_getter() if callable(mode_getter) else (Mode.ROOT if (input_allowed is None or input_allowed()) else Mode.ADVICE)
+                cid_getter = getattr(self, "_conversation_id_getter", None)
+                cid = str(cid_getter() or "") if callable(cid_getter) else ""
+                spec = (gate.registry.get("desktop.click") if gate is not None and hasattr(gate, "registry") else None) or CapabilitySpec(
+                    name="desktop.click", title_tr="Fare tıklaması", description_tr="Ham koordinat tıklaması",
+                    category="desktop", risk=RiskLevel.MEDIUM, read_only=False, reversible=True, requires_approval_in_root=True,
+                    input_schema={"type": "object"}, handler=lambda *a: {},
+                )
+                target_reader = getattr(self, "read_click_target", None)
+                seen = target_reader("desktop.click", p) if callable(target_reader) else {}
+                if isinstance(seen, dict) and seen.get("unreadable"):
+                    return {"ok": False, "verified": False, "blocked_by_policy": True,
+                            "error": "Tıklanacak ekran bölgesi okunamadığı için ham koordinat tıklaması engellendi.",
+                            "summary": "Tıklanacak ekran bölgesi okunamadığı için ham koordinat tıklaması engellendi."}
+                scope = eng.active_scope(cid, mode=mode) if cid else None
+                dec = eng.authorize(AuthorizationRequest(
+                    capability="desktop.click", params=dict(p), mode=mode, spec=spec,
+                    conversation_id=cid, desktop_service=getattr(self, "_desktop_control", None),
+                    origin=TrustBoundary.USER,
+                    source="" if scope is not None else "user",
+                    target_reader=(lambda *_a, **_k: seen) if isinstance(seen, dict) else None,
+                ))
+                if dec.outcome not in ("allow", "allow_direct_root"):
+                    return {"ok": False, "verified": False, "blocked_by_policy": True,
+                            "requires_approval": dec.requires_approval, "error": dec.user_reason_tr, "summary": dec.user_reason_tr}
+            else:
+                from .boundaries import _pressed_boundary, _seen_boundary
+                try:
+                    seen = self.read_click_target("desktop.click", p)
+                except Exception:
+                    seen = {"label": "", "editor": False, "unreadable": True}
+                if isinstance(seen, dict) and seen.get("unreadable"):
+                    return {"ok": False, "verified": False, "blocked_by_policy": True,
+                            "error": "Tıklanacak ekran bölgesi okunamadığı için ham koordinat tıklaması engellendi.",
+                            "summary": "Tıklanacak ekran bölgesi okunamadığı için ham koordinat tıklaması engellendi."}
+                if isinstance(seen, dict) and seen and (_seen_boundary(seen, "") or _pressed_boundary({}, seen, "")) is not None and not getattr(_HERE, "click_authorized", False):
+                    return {"ok": False, "verified": False, "blocked_by_policy": True, "requires_approval": True,
+                            "error": "Ham koordinat tıklaması yetki kapısı onayı olmadan engellendi.",
+                            "summary": "Ham koordinat tıklaması yetki kapısı onayı olmadan engellendi."}
         if "error" in p:
             return {"ok": False, "verified": False, "error": p["error"], "summary": p["error"],
                     "visible_text": self.visible_text(limit=1200, cancel_event=cancel)}
@@ -5123,10 +5390,11 @@ class DesktopBackendAdapter:
                 orig = bb.get("original_size") or [1, 1]
                 area_ratio = round((int(bb["width"]) * int(bb["height"])) / float(max(1, int(orig[0]) * int(orig[1]))), 3)
                 changed_region = {**bb, "area_ratio": area_ratio}
+            given = self._for_model(latest_raw, log_size, mon_pos, cancel_event=cancel_event) if return_crop else latest_raw
             if return_crop and changed_region.get("changed") and float(changed_region.get("area_ratio", 1.0)) <= 0.35:
                 try:
                     crop_res = inspect_region_from_frame(
-                        latest_raw,
+                        given,
                         region={
                             "x": float(changed_region["x"]),
                             "y": float(changed_region["y"]),
@@ -5148,7 +5416,7 @@ class DesktopBackendAdapter:
                     pass
             if return_crop and not out_img_url:
                 try:
-                    prep = prepare_vision_image(latest_raw, detail=detail)
+                    prep = prepare_vision_image(given, detail=detail)
                     out_img_url = str(prep.get("data_url") or "")
                     img_w = int(prep.get("width") or 0)
                     img_h = int(prep.get("height") or 0)
@@ -5564,7 +5832,7 @@ class DesktopBackendAdapter:
         bx, by, bw, bh = int(diff_box["x"]), int(diff_box["y"]), int(diff_box["width"]), int(diff_box["height"])
         auto_zoom = 1.6 if max(bw, bh) < 420 else 1.0
         inspected = inspect_region_from_frame(
-            after_raw,
+            self._for_model(after_raw, log_size, mon_pos, cancel_event=cancel_event),
             region={"x": bx, "y": by, "width": bw, "height": bh},
             coordinate_space="original_px",
             logical_size=log_size,
@@ -5578,13 +5846,14 @@ class DesktopBackendAdapter:
         ocr_duration_ms = 0
         ocr_text = ""
         ocr_preview = ""
-        if run_ocr and inspected.get("crop_png"):
-            from .visual_perception import verify_region_text
-            ver = verify_region_text(
-                inspected["crop_png"],
-                alt_png=inspected.get("alt_crop_png"),
+        ocr_png = inspected.get("_ocr_png") or inspected.get("crop_png")
+        if run_ocr and ocr_png:
+            from .visual_perception import verify_crop_with_ocr
+            ver = verify_crop_with_ocr(
+                ocr_png,
+                alt_png=inspected.get("_ocr_alt_png") or inspected.get("alt_crop_png"),
                 cross_check=False,
-                crop_to_logical_transform=inspected.get("crop_to_logical_transform"),
+                transform=inspected.get("crop_to_logical_transform"),
             )
             ocr_backend = str(ver.get("backend") or "none")
             ocr_duration_ms = int(ver.get("duration_ms") or 0)
@@ -5597,7 +5866,7 @@ class DesktopBackendAdapter:
             "image_data_url": inspected.get("data_url", ""),
             "width": inspected.get("width"),
             "height": inspected.get("height"),
-            "magnification": inspected.get("effective_zoom"),
+            "magnification": inspected.get("magnification") or inspected.get("effective_zoom"),
             "image_bytes": inspected.get("bytes"),
             "image_format": inspected.get("format"),
             "prep_ms": inspected.get("prep_ms"),
@@ -6007,6 +6276,10 @@ class DesktopBackendAdapter:
                 ),
             }
             if capture_after and after_prep and after_prep.get("data_url"):
+                if after_prep.get("_raw"):
+                    from ..actions.portal import prepare_vision_png
+                    given = self.paint_secrets(after_prep["_raw"], cancel_event=cancel_event)
+                    after_prep = after_prep if given is after_prep["_raw"] else prepare_vision_png(given)
                 out["fresh_image"] = True
                 out["image_data_url"] = after_prep["data_url"]
                 out["width"] = after_prep.get("width", 0)
@@ -6037,6 +6310,7 @@ class DesktopBackendAdapter:
         if isinstance(res, dict):
             if res.get("ok"):
                 self._note_typed_lines(text, eff_app, window_id)
+                self._note_typed_page(eff_app, self.focused_target(eff_app, fresh=True, window_id=window_id) or {}, text)
             if res.get("ok") and self._is_multitab_browser(eff_app) and self._is_rich_editor_payload(text, html):
                 hint = (
                     "Tarayıcı zengin metin editörleri yapıştırılan HTML/biçimlendirme içindeki renk (`style=\"color:...\"`), "

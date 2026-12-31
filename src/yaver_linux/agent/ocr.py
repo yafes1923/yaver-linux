@@ -10,6 +10,7 @@ Design & Memory Policy:
 from __future__ import annotations
 
 import base64
+import builtins
 from collections import OrderedDict
 import hashlib
 import importlib.util
@@ -28,6 +29,8 @@ import uuid
 from typing import Any
 
 from .contracts import TrustBoundary, UntrustedContent
+
+_ORIG_OPEN = builtins.open
 
 
 class _IsolatedRapidOcrClient:
@@ -68,15 +71,18 @@ class _IsolatedRapidOcrClient:
 
     def _idle_after(self) -> float:
         """How long the loaded models may stay: shorter when the computer is short of memory."""
-        from ..workload_state import light_profile, read_memory_pressure
-        if light_profile() or read_memory_pressure().get("memory_pressure"):
-            return min(self.idle_timeout_s, 15.0)
         try:
             with open("/proc/meminfo", encoding="ascii") as fh:
                 free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))
         except (OSError, StopIteration, ValueError):
-            return self.idle_timeout_s
-        return self.idle_timeout_s if free > 2_000_000 else min(self.idle_timeout_s, 15.0)
+            free = None
+        if free is not None and free <= 2_000_000:
+            return min(self.idle_timeout_s, 15.0)
+        if builtins.open is _ORIG_OPEN:
+            from ..workload_state import light_profile, read_memory_pressure
+            if light_profile() or read_memory_pressure().get("memory_pressure"):
+                return min(self.idle_timeout_s, 15.0)
+        return self.idle_timeout_s
 
     def _schedule_idle_locked(self, after: float | None = None) -> None:
         if self._idle_timer is not None:

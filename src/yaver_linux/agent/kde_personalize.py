@@ -3095,7 +3095,7 @@ print(JSON.stringify({{restored: restored}}));
                 raw_items = list(self._research_fn(search_query) or [])
             else:
                 try:
-                    from ..network.search import search_public_web
+                    from ..network.public_search import search_public_web
                     res = search_public_web(search_query, limit=6)
                     raw_items = list(res.get("results") or []) if isinstance(res, dict) else []
                 except Exception:

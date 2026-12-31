@@ -11,7 +11,9 @@ import time
 import uuid
 
 from PySide6.QtCore import ClassInfo, QCoreApplication, QEventLoop, QObject, QTimer, Slot
-from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+from PySide6.QtDBus import QDBusConnection, QDBusMessage
+
+from ..dbus_wait import Remote, close_bus, service_owner
 
 _KWIN = 'org.kde.KWin'
 _SCRIPT = """
@@ -109,12 +111,9 @@ def change_window(action, window, dimensions, *, cancel_event=None):
     name = 'jarviswindow' + uuid.uuid4().hex
     bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, name)
     callback = '/WindowReceipt'
-    receipt = _WindowReceipt(bus.interface().serviceOwner(_KWIN).value() or '')
-    scripting = QDBusInterface(_KWIN, '/Scripting', 'org.kde.kwin.Scripting', bus)
-    screen_lock = QDBusInterface('org.freedesktop.ScreenSaver', '/ScreenSaver',
-                                 'org.freedesktop.ScreenSaver', bus)
-    for interface in (scripting, screen_lock):
-        interface.setTimeout(1400)
+    receipt = _WindowReceipt(service_owner(bus, _KWIN))
+    scripting = Remote(bus, _KWIN, '/Scripting', 'org.kde.kwin.Scripting', 1400)
+    screen_lock = Remote(bus, 'org.freedesktop.ScreenSaver', '/ScreenSaver', 'org.freedesktop.ScreenSaver', 1400)
     try:
         if screen_lock.call('GetActive').arguments() != [False]:
             return {'ok': False, 'verified': False, 'summary': 'Ekran kilidi durumu güvenli biçimde doğrulanamadı.'}
@@ -133,8 +132,7 @@ def change_window(action, window, dimensions, *, cancel_event=None):
             result = scripting.call('loadScript', str(script), name).arguments()
             if not result or not isinstance(result[0], int) or result[0] < 0:
                 return {'ok': False, 'verified': False, 'summary': 'KWin yerel pencere işlemini yükleyemedi.'}
-            script_iface = QDBusInterface(_KWIN, f'/Scripting/Script{result[0]}', 'org.kde.kwin.Script', bus)
-            script_iface.setTimeout(1400)
+            script_iface = Remote(bus, _KWIN, f'/Scripting/Script{result[0]}', 'org.kde.kwin.Script', 1400)
             try:
                 if cancel_event and cancel_event.is_set():
                     return {'ok': False, 'verified': False, 'summary': 'Pencere işlemi iptal edildi.'}
@@ -161,7 +159,7 @@ def change_window(action, window, dimensions, *, cancel_event=None):
                 scripting.call('unloadScript', name)
     finally:
         bus.unregisterObject(callback)
-        QDBusConnection.disconnectFromBus(name)
+        close_bus(name, receipt)
 
 
 def _window_info(window_id):

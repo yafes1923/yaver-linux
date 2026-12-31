@@ -7,6 +7,11 @@ ROOT=Path(__file__).resolve().parents[1];sys.path[:0]=[str(ROOT/'src'),str(ROOT/
 os.umask(0o077)
 p=argparse.ArgumentParser();p.add_argument('modules',nargs='*');args=p.parse_args()
 os.environ['PYTHONPATH']=str(ROOT/'src')
+os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
+os.environ['YAVER_NO_DESKTOP_SIDE_EFFECTS']='1'
+os.environ['YAVER_DESKTOP_SIDE_EFFECTS']='0'
+os.environ.pop('DISPLAY',None)
+os.environ.pop('WAYLAND_DISPLAY',None)
 # Kişisel Pocket/HF önbelleği okunmaz: gerçek pocket.assets boş geçici önbelleğe bakar ve kendi
 # üretim hata iletisini (Piper yedeği) verir; işlevi sahtelemek bu iletiyi doğrulayan testi bozuyordu.
 import tempfile

@@ -484,7 +484,7 @@ class ConversationEchoGuardKeepWarmAndEarlyCommitTests(unittest.TestCase):
                 self.assertFalse(voice.is_likely_tts_echo("onay verebilir"))
 
     def test_continuous_session_keeps_stt_and_tts_warm_then_restores_on_stop(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, patch.dict("os.environ", {"YAVER_LIGHT": "0"}):
             prefs = Preferences(td)
             prefs.set(sttModel="fixture-stt", ttsModel="fixture-tts", spokenReplies=True)
             audio = FullDuplexFakeAudio()

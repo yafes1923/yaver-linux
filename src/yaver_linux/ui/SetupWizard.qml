@@ -307,7 +307,7 @@ UiDialog {
                         anchors.centerIn: parent
                         text: "Kaldığı yerden devam"
                         color: theme.accentSoft
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.weight: Font.Medium
                     }
                 }
@@ -325,7 +325,7 @@ UiDialog {
                         anchors.centerIn: parent
                         text: wizard.readyChecksCount + "/" + wizard.allChecks.length + " bileşen hazır"
                         color: wizard.missingRequiredCount > 0 ? theme.warning : theme.textSecondary
-                        font.pixelSize: 11
+                        font.pixelSize: 12
                         font.weight: Font.Medium
                     }
                 }
@@ -715,7 +715,7 @@ UiDialog {
                                                     anchors.centerIn: parent
                                                     text: wizard.missingRecommendedInstallableCount + " kurulabilir eksik"
                                                     color: theme.accentSoft
-                                                    font.pixelSize: 10
+                                                    font.pixelSize: 12
                                                     font.weight: Font.Medium
                                                 }
                                             }
@@ -878,7 +878,7 @@ UiDialog {
                                         Layout.fillWidth: true
                                         text: "· " + stateGroup.modelData.subtitle
                                         color: theme.muted
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         elide: Text.ElideRight
                                     }
                                 }
@@ -954,7 +954,7 @@ UiDialog {
                                                                         anchors.centerIn: parent
                                                                         text: modelData.tierLabel || (modelData.tier === "required" ? "Zorunlu" : (modelData.tier === "recommended" ? "Önerilen" : "İsteğe bağlı"))
                                                                         color: modelData.tier === "required" ? theme.accentSoft : theme.muted
-                                                                        font.pixelSize: 10
+                                                                        font.pixelSize: 12
                                                                     }
                                                                 }
                                                                 Rectangle {
@@ -969,7 +969,7 @@ UiDialog {
                                                                         anchors.centerIn: parent
                                                                         text: (!modelData.ok && modelData.requiresPolkit) ? "Polkit gerekir" : (modelData.costLabel || "Ücretsiz")
                                                                         color: (!modelData.ok && modelData.requiresPolkit) ? theme.warning : theme.textSecondary
-                                                                        font.pixelSize: 10
+                                                                        font.pixelSize: 12
                                                                     }
                                                                 }
                                                             }
@@ -981,7 +981,7 @@ UiDialog {
                                                                 textFormat: Text.PlainText
                                                                 wrapMode: Text.WordWrap
                                                                 color: theme.textSecondary
-                                                                font.pixelSize: 11
+                                                                font.pixelSize: 12
                                                             }
                                                         }
                                                         LineIcon {
@@ -1037,7 +1037,7 @@ UiDialog {
                                                         visible: modelData.ok && !modelData.rollbackAvailable
                                                         text: "Hazır"
                                                         color: theme.success
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: 12
                                                         font.weight: Font.DemiBold
                                                     }
                                                 }
@@ -1052,7 +1052,7 @@ UiDialog {
                                                 textFormat: Text.PlainText
                                                 wrapMode: Text.WordWrap
                                                 color: theme.danger
-                                                font.pixelSize: 11
+                                                font.pixelSize: 12
                                             }
 
                                             // Expandable details (click or Enter/Space) — no info removed
@@ -1076,7 +1076,7 @@ UiDialog {
                                                         textFormat: Text.PlainText
                                                         wrapMode: Text.WordWrap
                                                         color: theme.textSecondary
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: 12
                                                     }
                                                     Text {
                                                         visible: Boolean(modelData.without)
@@ -1085,7 +1085,7 @@ UiDialog {
                                                         textFormat: Text.PlainText
                                                         wrapMode: Text.WordWrap
                                                         color: modelData.ok ? theme.muted : theme.warning
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: 12
                                                     }
                                                     Text {
                                                         Layout.fillWidth: true
@@ -1093,7 +1093,7 @@ UiDialog {
                                                         textFormat: Text.PlainText
                                                         wrapMode: Text.WordWrap
                                                         color: theme.subtle
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: 12
                                                     }
                                                     Text {
                                                         visible: Boolean(modelData.sizeHint || modelData.license)
@@ -1104,7 +1104,7 @@ UiDialog {
                                                         textFormat: Text.PlainText
                                                         wrapMode: Text.WordWrap
                                                         color: theme.subtle
-                                                        font.pixelSize: 11
+                                                        font.pixelSize: 12
                                                     }
                                                     RowLayout {
                                                         Layout.fillWidth: true
@@ -1142,7 +1142,7 @@ UiDialog {
                                 id: histCol
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                                 spacing: 4
-                                Text { text: "Kurulum ve geri alma geçmişi"; color: theme.textSecondary; font.pixelSize: 11; font.weight: Font.DemiBold }
+                                Text { text: "Kurulum ve geri alma geçmişi"; color: theme.textSecondary; font.pixelSize: 12; font.weight: Font.DemiBold }
                                 Repeater {
                                     model: wizard.wiz ? wizard.wiz.installHistory : []
                                     delegate: Text {
@@ -1151,7 +1151,7 @@ UiDialog {
                                         wrapMode: Text.WordWrap
                                         textFormat: Text.PlainText
                                         color: modelData.ok ? theme.muted : theme.warning
-                                        font.pixelSize: 11
+                                        font.pixelSize: 12
                                         text: "• [" + modelData.action + "] " + modelData.componentId + ": " + modelData.detail
                                     }
                                 }
@@ -1233,7 +1233,7 @@ UiDialog {
                                                     Layout.fillWidth: true
                                                     text: modelData.label
                                                     color: theme.muted
-                                                    font.pixelSize: 11
+                                                    font.pixelSize: 12
                                                     elide: Text.ElideRight
                                                 }
                                                 Rectangle {
@@ -1256,7 +1256,7 @@ UiDialog {
                                                 textFormat: Text.PlainText
                                                 wrapMode: Text.WordWrap
                                                 color: theme.textSecondary
-                                                font.pixelSize: 11
+                                                font.pixelSize: 12
                                             }
                                         }
                                     }
@@ -1302,7 +1302,7 @@ UiDialog {
                             wrapMode: Text.WordWrap
                             textFormat: Text.PlainText
                             color: theme.muted
-                            font.pixelSize: 11
+                            font.pixelSize: 12
                             text: wizard.laterHint
                         }
                     }
@@ -1378,7 +1378,7 @@ UiDialog {
                                                 anchors.centerIn: parent
                                                 text: modelData.costBadge
                                                 color: modelData.costTone === "warning" ? theme.warning : (modelData.costTone === "success" ? theme.success : theme.accentSoft)
-                                                font.pixelSize: 10; font.weight: Font.Medium
+                                                font.pixelSize: 12; font.weight: Font.Medium
                                             }
                                         }
                                     }
@@ -1394,7 +1394,7 @@ UiDialog {
                                             required property string modelData
                                             Layout.fillWidth: true; wrapMode: Text.WordWrap
                                             text: (index + 1) + ". " + modelData
-                                            color: theme.muted; font.pixelSize: 11
+                                            color: theme.muted; font.pixelSize: 12
                                         }
                                     }
                                     RowLayout {
@@ -1406,7 +1406,7 @@ UiDialog {
                                             text: modelData.availability || ""
                                             textFormat: Text.PlainText
                                             color: modelData.available ? theme.muted : theme.warning
-                                            font.pixelSize: 11
+                                            font.pixelSize: 12
                                             elide: Text.ElideRight
                                         }
                                         Item { Layout.fillWidth: !Boolean(modelData.availability) }
@@ -1434,7 +1434,7 @@ UiDialog {
 
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap
-                            color: theme.muted; font.pixelSize: 11
+                            color: theme.muted; font.pixelSize: 12
                             text: "Bilgisayarda çalışan yerel model sağlayıcısı henüz desteklenmiyor; yukarıdaki seçeneklerden biriyle başlayabilirsiniz."
                         }
                     }
@@ -1484,7 +1484,7 @@ UiDialog {
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     text: wizard.connSummary.detail || ""
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                 }
                             }
                         }
@@ -1500,7 +1500,7 @@ UiDialog {
                         }
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap
-                            color: theme.muted; font.pixelSize: 11
+                            color: theme.muted; font.pixelSize: 12
                             text: "Giriş sağlayıcının kendi sayfasında yapılır; Yaver parolanızı görmez. Bu adımı atlayıp daha sonra Ayarlar → Hesaplar ve Abonelikler bölümünden de bağlanabilirsiniz."
                         }
 
@@ -1523,7 +1523,7 @@ UiDialog {
                                 Text { text: "API anahtarı (isteğe bağlı · yalnız KWallet)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                     text: wizard.apiFree
                                         ? "OpenRouter seçili: yalnız ücretsiz (':free') modeller kullanılır."
                                         : ("OpenAI API kullanım başına ücretlendirilir (bütçe sınırı " + (wizard.appBackend ? wizard.appBackend.openaiBudgetDisplay : "") + "). Abonelikle bağlandıysanız bu alanı boş bırakın.")
@@ -1563,7 +1563,7 @@ UiDialog {
                                 Text {
                                     visible: Boolean(wizard.appBackend && wizard.appBackend.integrations && wizard.appBackend.integrations.status.length > 0)
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    color: theme.accentSoft; font.pixelSize: 11
+                                    color: theme.accentSoft; font.pixelSize: 12
                                     text: (wizard.appBackend && wizard.appBackend.integrations) ? wizard.appBackend.integrations.status : ""
                                 }
                             }
@@ -1610,18 +1610,18 @@ UiDialog {
                                         Text { Layout.fillWidth: true; text: modelData.label; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
                                         Text {
                                             text: modelData.service === "" ? "Hazır" : (ready ? "Anahtar kayıtlı" : "Anahtar eklenmedi")
-                                            color: ready ? theme.success : theme.muted; font.pixelSize: 11
+                                            color: ready ? theme.success : theme.muted; font.pixelSize: 12
                                         }
                                     }
                                     Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: modelData.purpose; color: theme.textSecondary; font.pixelSize: 12 }
-                                    Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Kota: " + modelData.quota + " · Ücret: " + modelData.cost; color: theme.muted; font.pixelSize: 11 }
-                                    Text { visible: modelData.service !== ""; Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Eklenmezse: " + modelData.without; color: theme.muted; font.pixelSize: 11 }
+                                    Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Kota: " + modelData.quota + " · Ücret: " + modelData.cost; color: theme.muted; font.pixelSize: 12 }
+                                    Text { visible: modelData.service !== ""; Layout.fillWidth: true; wrapMode: Text.WordWrap; text: "Eklenmezse: " + modelData.without; color: theme.muted; font.pixelSize: 12 }
                                 }
                             }
                         }
                         Text {
                             Layout.fillWidth: true; wrapMode: Text.WordWrap
-                            color: theme.subtle; font.pixelSize: 11
+                            color: theme.subtle; font.pixelSize: 12
                             text: "Kota ve ücretler " + (wizard.wiz ? wizard.wiz.searchPriceDate : "") + " tarihlidir; kaydolmadan önce sağlayıcının sayfasından doğrulayın."
                         }
                         Rectangle {
@@ -1670,12 +1670,12 @@ UiDialog {
                                 Text {
                                     visible: Boolean(wizard.appBackend && wizard.appBackend.integrations && wizard.appBackend.integrations.status.length > 0)
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    color: theme.accentSoft; font.pixelSize: 11
+                                    color: theme.accentSoft; font.pixelSize: 12
                                     text: (wizard.appBackend && wizard.appBackend.integrations) ? wizard.appBackend.integrations.status : ""
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                     text: "Anahtarı kaydetmek arama yapmaz ve kota harcamaz. Denemek veya sıralamak için: Ayarlar → İnternet."
                                 }
                             }
@@ -1708,7 +1708,7 @@ UiDialog {
                                 visible: wizard.laterHint.length > 0
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                 text: wizard.laterHint
-                                color: theme.muted; font.pixelSize: 11
+                                color: theme.muted; font.pixelSize: 12
                             }
                         }
 
@@ -1797,7 +1797,7 @@ UiDialog {
                                     rowSpacing: 8
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 4
-                                        Text { text: "Giriş mikrofonu"; color: theme.muted; font.pixelSize: 11 }
+                                        Text { text: "Giriş mikrofonu"; color: theme.muted; font.pixelSize: 12 }
                                         UiCombo { label: "Giriş mikrofonu"
                                             objectName: "wizardInputDeviceCombo"
                                             Layout.fillWidth: true
@@ -1809,7 +1809,7 @@ UiDialog {
                                     }
                                     ColumnLayout {
                                         Layout.fillWidth: true; spacing: 4
-                                        Text { text: "Çıkış hoparlörü / kulaklık"; color: theme.muted; font.pixelSize: 11 }
+                                        Text { text: "Çıkış hoparlörü / kulaklık"; color: theme.muted; font.pixelSize: 12 }
                                         UiCombo { label: "Çıkış hoparlörü"
                                             objectName: "wizardOutputDeviceCombo"
                                             Layout.fillWidth: true
@@ -1822,7 +1822,7 @@ UiDialog {
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                     text: (wizard.appBackend && wizard.appBackend.voice && wizard.appBackend.voice.microphoneStatus)
                                         ? wizard.appBackend.voice.microphoneStatus
                                         : "Cihaz listesi salt okunur okunur; ses kaydı veya hoparlör testi yalnızca siz başlattığınızda yapılır."
@@ -1870,7 +1870,7 @@ UiDialog {
                                     visible: text.length > 0
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     color: (wizard.appBackend && wizard.appBackend.voice && wizard.appBackend.voice.state === "error") ? theme.danger : theme.accentSoft
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     text: (wizard.appBackend && wizard.appBackend.voice)
                                         ? (wizard.appBackend.voice.transcript && wizard.appBackend.voice.transcript.length > 0
                                             ? ("Algılanan konuşma: " + wizard.appBackend.voice.transcript)
@@ -1921,7 +1921,7 @@ UiDialog {
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                     text: (wizard.appBackend && wizard.appBackend.voice && wizard.appBackend.voice.wakeWordStatus)
                                         ? wizard.appBackend.voice.wakeWordStatus
                                         : "Varsayılan olarak kapalıdır; açtığınızda tüm dinleme yalnızca cihaz içinde gerçekleşir."
@@ -1984,7 +1984,7 @@ UiDialog {
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11; lineHeight: 1.4
+                                    color: theme.muted; font.pixelSize: 12; lineHeight: 1.4
                                     text: "Fiziksel fare/klavye denetimi yalnızca Tam Yetki modunda ve KDE 'Uzaktan Denetim' penceresinde vereceğiniz fiziksel onayla açılır. /dev/uinput atlatması kapalıdır; parola ve Polkit pencerelerinde girdi otomatik engellenir."
                                 }
                                 Text {
@@ -1992,7 +1992,7 @@ UiDialog {
                                     visible: text.length > 0
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     color: (wizard.appBackend && wizard.appBackend.agent && wizard.appBackend.agent.portalInputActive) ? theme.success : theme.accentSoft
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     text: (wizard.appBackend && wizard.appBackend.agent) ? wizard.appBackend.agent.portalInputStatus : ""
                                 }
                                 Flow {
@@ -2026,7 +2026,7 @@ UiDialog {
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11; lineHeight: 1.4
+                                    color: theme.muted; font.pixelSize: 12; lineHeight: 1.4
                                     text: "Bu kalıcı bir KWin iznidir (.desktop kaydı); kendiliğinden kurulmaz. Kapattığında kayıt silinir. Motor ilk kullanımda arka planda derlenir; uçbirim gerekmez."
                                 }
                                 Text {
@@ -2034,7 +2034,7 @@ UiDialog {
                                     visible: Boolean(wizard.appBackend && wizard.appBackend.desktopEngineBuildMessage && wizard.appBackend.desktopEngineBuildMessage.length > 0)
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                                     color: (wizard.appBackend && wizard.appBackend.desktopEngineBuildState === "ready") ? theme.success : theme.warning
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     text: wizard.appBackend ? wizard.appBackend.desktopEngineBuildMessage : ""
                                 }
                                 ActionButton {
@@ -2064,7 +2064,7 @@ UiDialog {
                                     Text {
                                         objectName: "wizardActiveModeBadge"
                                         text: "Aktif: " + (wizard.appBackend ? wizard.appBackend.mode : "Sadece Öneri")
-                                        color: theme.accentSoft; font.pixelSize: 11; font.weight: Font.DemiBold
+                                        color: theme.accentSoft; font.pixelSize: 12; font.weight: Font.DemiBold
                                     }
                                 }
                                 Text {
@@ -2189,7 +2189,7 @@ UiDialog {
                                 }
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                    color: theme.muted; font.pixelSize: 11
+                                    color: theme.muted; font.pixelSize: 12
                                     text: "Not: Çekirdek erişim izleyici ve kök yardımcıları isteğe bağlıdır ve Polkit onayı gerektirir; bilgisayar başındayken Ayarlar → Gizlilik ve Güvenlik üzerinden kurulabilir."
                                 }
                             }
@@ -2264,7 +2264,7 @@ UiDialog {
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
                                     color: theme.textSecondary
-                                    font.pixelSize: 11
+                                    font.pixelSize: 12
                                     lineHeight: 1.4
                                     text: "Bileşenler: " + wizard.readyChecksCount + "/" + wizard.allChecks.length + " hazır"
                                         + (wizard.missingChecksCount > 0 ? (" (" + wizard.missingChecksCount + " eksik)") : "")
@@ -2318,7 +2318,7 @@ UiDialog {
                                                 textFormat: Text.PlainText
                                                 wrapMode: Text.WordWrap
                                                 color: st.tone === "warning" ? theme.warning : theme.textSecondary
-                                                font.pixelSize: 11
+                                                font.pixelSize: 12
                                             }
                                         }
                                         ActionButton {
@@ -2417,13 +2417,13 @@ UiDialog {
                                                             ? "Başarısız"
                                                             : (modelData.status === "pending_manual" ? "Elle onay bekliyor" : "Uyarı"))
                                                     color: modelData.status === "pass" ? theme.success : (modelData.status === "fail" ? theme.danger : (modelData.status === "pending_manual" ? theme.accentSoft : theme.warning))
-                                                    font.pixelSize: 10; font.weight: Font.Medium
+                                                    font.pixelSize: 12; font.weight: Font.Medium
                                                 }
                                             }
                                             Text {
                                                 visible: modelData.durationMs > 0
                                                 text: modelData.durationMs + " ms"
-                                                color: theme.subtle; font.pixelSize: 10
+                                                color: theme.subtle; font.pixelSize: 12
                                             }
                                         }
                                         Text {
@@ -2431,7 +2431,7 @@ UiDialog {
                                             text: modelData.detail
                                             textFormat: Text.PlainText
                                             wrapMode: Text.WordWrap
-                                            color: theme.muted; font.pixelSize: 11
+                                            color: theme.muted; font.pixelSize: 12
                                         }
                                     }
                                 }
@@ -2448,7 +2448,7 @@ UiDialog {
                                 id: doneNote
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                                 wrapMode: Text.WordWrap
-                                color: theme.textSecondary; font.pixelSize: 11
+                                color: theme.textSecondary; font.pixelSize: 12
                                 text: "'Yaver'i başlat' ile sihirbaz kapanır ve sohbet ekranı açılır. Sihirbazı dilediğiniz zaman Ayarlar → Genel → Kurulum sihirbazını aç üzerinden yeniden çalıştırabilirsiniz."
                             }
                         }

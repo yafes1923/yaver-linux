@@ -6,7 +6,9 @@ import uuid
 from pathlib import Path
 
 from PySide6.QtCore import ClassInfo, QObject, Slot, QTimer, QEventLoop
-from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+from PySide6.QtDBus import QDBusConnection, QDBusMessage
+
+from ..dbus_wait import Remote, close_bus, delete_receiver, service_owner
 
 KWIN = "org.kde.KWin"
 INTERFACE = "org.yaverlinux.InputFocus"
@@ -62,21 +64,18 @@ class Probe:
     def __init__(self):
         self.name = "yaverfocus" + uuid.uuid4().hex
         self.bus = QDBusConnection.connectToBus(QDBusConnection.BusType.SessionBus, self.name)
-        self.scripting = QDBusInterface(KWIN, "/Scripting", "org.kde.kwin.Scripting", self.bus)
-        self.lock = QDBusInterface("org.freedesktop.ScreenSaver", "/ScreenSaver",
-                                   "org.freedesktop.ScreenSaver", self.bus)
-        for iface in (self.lock, self.scripting):
-            iface.setTimeout(700)
+        self.scripting = Remote(self.bus, KWIN, "/Scripting", "org.kde.kwin.Scripting", 700)
+        self.lock = Remote(self.bus, "org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver", 700)
 
     def close(self):
-        QDBusConnection.disconnectFromBus(self.name)
+        close_bus(self.name)
 
     def read(self):
         if self.lock.call("GetActive").arguments() != [False]:
             raise LockedSession
         token = uuid.uuid4().hex
         path = "/Receipt" + token
-        owner = self.bus.interface().serviceOwner(KWIN).value()
+        owner = service_owner(self.bus, KWIN, 700)
         receiver = Receipt(token, owner)
         if not owner or not self.bus.registerObject(path, receiver, QDBusConnection.RegisterOption.ExportAllSlots):
             raise RuntimeError("KWin receipt unavailable")
@@ -91,9 +90,7 @@ class Probe:
                 if not result or type(result[0]) is not int or result[0] < 0:
                     raise RuntimeError("KWin script unavailable")
                 try:
-                    iface = QDBusInterface(KWIN, f"/Scripting/Script{result[0]}", "org.kde.kwin.Script", self.bus)
-                    iface.setTimeout(700)
-                    iface.call("run")
+                    Remote(self.bus, KWIN, f"/Scripting/Script{result[0]}", "org.kde.kwin.Script", 700).call("run")
                     if not receiver.done:
                         timer = QTimer(receiver)
                         timer.setSingleShot(True)
@@ -107,6 +104,7 @@ class Probe:
                     self.scripting.call("unloadScript", script_name)
         finally:
             self.bus.unregisterObject(path)
+            delete_receiver(receiver)
 
 
 def matches(receipt, window):

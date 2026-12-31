@@ -4,7 +4,7 @@
 #   YAVER_TEST_KOL=4 tools/tam_regresyon.sh   (paralel kol sayısı; varsayılan çekirdek/2, en çok 8)
 set -u
 cd "$(dirname "$(readlink -f "$0")")/.." || exit 2
-PY=.venv/bin/python
+PY=${YAVER_PYTHON:-.venv/bin/python}
 [ -x "$PY" ] || { echo "Hata: .venv bulunamadı; önce ./kur.sh çalıştır." >&2; exit 2; }
 O=${1:-.dev/regresyon/$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$O" || exit 2
@@ -12,7 +12,8 @@ if [ -n "$(ls -A "$O")" ]; then echo "Hata: $O boş değil; eski sonuçların ü
 KOL=${YAVER_TEST_KOL:-$(( $(nproc) / 2 ))}
 [ "$KOL" -gt 8 ] && KOL=8
 [ "$KOL" -lt 1 ] && KOL=1
-export O PY PYTHONPATH=src:tests QT_QPA_PLATFORM=offscreen
+unset DISPLAY WAYLAND_DISPLAY
+export O PY PYTHONPATH=src:tests QT_QPA_PLATFORM=offscreen YAVER_NO_DESKTOP_SIDE_EFFECTS=1 YAVER_DESKTOP_SIDE_EFFECTS=0
 
 # Masaüstü girdi kilidi makine çapındadır ($XDG_RUNTIME_DIR altında): aynı anda koşan iki test, hatta açık olan Yaver, birbirini
 # reddettirirdi. Her modül, gerçek soketlere bağ veren kendi çalışma dizinini ve böylece kendi kilidini alır.

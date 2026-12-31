@@ -14,6 +14,8 @@ import sqlite3
 from typing import Any
 import zlib
 
+from ..db_recovery import connect_readonly
+
 FILE_NAME = "automation-archive.sqlite3"
 KEEP_RUNS = 200     # newest runs of a task that stay in the task database
 MOVE_AT_ONCE = 200  # a long history from before moves in small parts, so no run waits for it
@@ -71,7 +73,7 @@ class AutomationArchive:
     def _read(self, sql: str, values: tuple = ()) -> list[sqlite3.Row]:
         if not self.path.is_file() or self.path.is_symlink():
             return []
-        with closing(sqlite3.connect(f"{self.path.absolute().as_uri()}?mode=ro", uri=True, timeout=5.0)) as conn:
+        with closing(connect_readonly(self.path, timeout=5.0)) as conn:
             conn.row_factory = sqlite3.Row
             return conn.execute(sql, values).fetchall()
 

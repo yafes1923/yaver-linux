@@ -127,6 +127,13 @@ def contains_secret(text: str) -> bool:
     return mask_secrets(s) != s
 
 
+def beside_a_label(label: str, value: str) -> bool:
+    """On a screen the label and its value are two pieces: "Parola" | "x7!kQ". Only a value with a digit or a sign counts, so the button
+    "Göster" beside the same label stays readable."""
+    value = str(value or "").strip()
+    return bool(re.fullmatch(r"(?=\S*[\d!@#$%^&*+_?])\S{3,200}", value)) and contains_secret(f"{str(label or '').rstrip(' :=')}: {value}")
+
+
 def mask_added(before: str, after: str) -> bool:
     """A model only sees masked values; writing the mask back would destroy the real one."""
     return any(after.count(m) > before.count(m) for m in (MARK, "[özel anahtar gizlendi]", "[kart gizlendi",

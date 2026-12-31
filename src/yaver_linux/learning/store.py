@@ -464,6 +464,7 @@ class LearningStore:
             frozenset() if os_fingerprint else compatible_legacy_os_fingerprints()
         )
         self._lock = threading.RLock()
+        self._closed = False
         open_or_recover(self.db_path, self._open, "Öğrenme kaydı",
                         "Öğrenme kapalı başlatıldı; Ayarlar'dan yeniden açabilirsiniz.")
         self.recovered_at = recovered_at(self.db_path)
@@ -497,6 +498,7 @@ class LearningStore:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             try:
                 self._conn.close()
             except Exception:

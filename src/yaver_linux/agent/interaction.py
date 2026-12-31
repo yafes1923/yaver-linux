@@ -28,6 +28,7 @@ import time
 import uuid
 from typing import Any
 
+from .. import dbus_wait
 from ..actions.portal import unpack_dbus
 from ..security import PolicyError, require_normal_user
 from .contracts import CapabilitySpec, RiskLevel, TrustBoundary, UntrustedContent
@@ -217,7 +218,7 @@ class AtSpiBridge:
             try:
                 if sess.isConnected():
                     msg = QDBusMessage.createMethodCall("org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus", "GetAddress")
-                    rep = sess.call(msg, timeout=1500)
+                    rep = dbus_wait.call(sess, msg, 1500)
                     if rep.type() == QDBusMessage.MessageType.ReplyMessage and rep.arguments():
                         addr = str(rep.arguments()[0] or "").strip()
                         if addr:
@@ -281,7 +282,7 @@ class AtSpiBridge:
         msg = QDBusMessage.createMethodCall(dest, path, iface, method)
         if args:
             msg.setArguments(args)
-        rep = bus.call(msg, timeout=timeout_ms)
+        rep = dbus_wait.call(bus, msg, timeout_ms)
         if rep.type() != QDBusMessage.MessageType.ReplyMessage:
             return False, None
         raw_args = rep.arguments()
@@ -293,16 +294,47 @@ class AtSpiBridge:
         ok, val = self._call_qt(dest, path, "org.freedesktop.DBus.Properties", "Get", [iface, prop])
         return val if ok else ""
 
+    def read_many(self, questions: list[tuple[str, str, str]], timeout_ms: int = 1200) -> list[Any]:
+        """The answers to many (bus, path, what) in the time of about one: all are sent before the first answer is waited for.
+
+        what: state | role | name | description | count | children | extents | text | long text | whole text | size | actions. A question without an answer gives None."""
+        from PySide6.QtDBus import QDBusMessage
+        from .portal_input import _dbus_uint32
+        bus = self._get_bus()
+        if bus is None:
+            return [None] * len(questions)
+        a11y, props = "org.a11y.atspi.Accessible", "org.freedesktop.DBus.Properties"
+        ask = {"state": (a11y, "GetState", None), "role": (a11y, "GetRoleName", None), "children": (a11y, "GetChildren", None),
+               "name": (props, "Get", [a11y, "Name"]), "description": (props, "Get", [a11y, "Description"]), "count": (props, "Get", [a11y, "ChildCount"]),
+               "extents": ("org.a11y.atspi.Component", "GetExtents", [_dbus_uint32(1)]), "text": ("org.a11y.atspi.Text", "GetText", [0, 40]),
+               "long text": ("org.a11y.atspi.Text", "GetText", [0, 1024]), "whole text": ("org.a11y.atspi.Text", "GetText", [0, -1]),
+               "size": (props, "Get", ["org.a11y.atspi.Text", "CharacterCount"]), "actions": ("org.a11y.atspi.Action", "GetActions", None)}
+        read = {"children": self._refs, "extents": self._box, "actions": self._action_names}
+        sent = []
+        for dest, path, what in questions:
+            iface, method, args = ask[what]
+            msg = QDBusMessage.createMethodCall(dest, path, iface, method)
+            if args:
+                msg.setArguments(args)
+            sent.append(bus.asyncCall(msg, timeout=timeout_ms))
+        out = []
+        for (_dest, _path, what), call in zip(questions, sent):
+            ok, value = self._answer(dbus_wait.finish(call))
+            out.append(read.get(what, lambda v: v)(value) if ok else None)
+        return out
+
     def _get_role(self, dest: str, path: str) -> str:
         ok, val = self._call_qt(dest, path, "org.a11y.atspi.Accessible", "GetRoleName")
         return str(val or "") if ok else ""
 
     def _get_children(self, dest: str, path: str) -> list[tuple[str, str]]:
         ok, val = self._call_qt(dest, path, "org.a11y.atspi.Accessible", "GetChildren")
-        if not ok or not isinstance(val, (list, tuple)):
-            return []
+        return self._refs(val) if ok else []
+
+    @staticmethod
+    def _refs(val: Any) -> list[tuple[str, str]]:
         refs: list[tuple[str, str]] = []
-        for item in val:
+        for item in val if isinstance(val, (list, tuple)) else ():
             if isinstance(item, (list, tuple)) and len(item) == 2:
                 b, p = str(item[0] or ""), str(item[1] or "")
                 if b and p:
@@ -315,10 +347,12 @@ class AtSpiBridge:
 
     def _get_actions(self, dest: str, path: str) -> tuple[str, ...]:
         ok, val = self._call_qt(dest, path, "org.a11y.atspi.Action", "GetActions")
-        if not ok or not isinstance(val, (list, tuple)):
-            return ()
+        return self._action_names(val) if ok else ()
+
+    @staticmethod
+    def _action_names(val: Any) -> tuple[str, ...]:
         out: list[str] = []
-        for row in val:
+        for row in val if isinstance(val, (list, tuple)) else ():
             if isinstance(row, (list, tuple)) and row and row[0]:
                 out.append(str(row[0]))
         return tuple(out)
@@ -333,11 +367,28 @@ class AtSpiBridge:
         """Read (x, y, width, height) of an AT-SPI Component (coord_type=1 window-relative, 0 screen)."""
         from .portal_input import _dbus_uint32
         ok, val = self._call_qt(dest, path, "org.a11y.atspi.Component", "GetExtents", [_dbus_uint32(int(coord_type))])
-        if ok and isinstance(val, (list, tuple)) and len(val) == 4 and all(isinstance(n, (int, float)) for n in val):
+        return self._box(val) if ok else None
+
+    @staticmethod
+    def _box(val: Any) -> dict[str, int] | None:
+        if isinstance(val, (list, tuple)) and len(val) == 4 and all(isinstance(n, (int, float)) for n in val):
             x, y, w, h = (int(val[0]), int(val[1]), int(val[2]), int(val[3]))
             if w > 0 and h > 0:
                 return {"x": x, "y": y, "width": w, "height": h}
         return None
+
+    def title_bar(self, top: dict[str, str], frame: tuple[int, int]) -> tuple[int, int]:
+        """How far the inside of a window begins from the corner of its frame; positions in the tree count from the inside."""
+        inside = self.get_extents(top["bus_name"], top["path"])
+        if not inside or not 0 <= frame[0] - inside["width"] <= 40 or not 0 <= frame[1] - inside["height"] <= 90:
+            return 0, 0
+        side = (frame[0] - inside["width"]) // 2
+        return side - inside["x"], frame[1] - inside["height"] - side - inside["y"]
+
+    def _process_of(self, app: dict[str, str]) -> int:
+        ok, owner = self._call_qt("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", [app["bus_name"]])
+        owner = owner[0] if isinstance(owner, (list, tuple)) and owner else owner
+        return owner if ok and type(owner) is int else 0
 
     def list_applications(self, *, cancel_event=None) -> list[dict[str, str]]:
         refs = self._get_children("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root")

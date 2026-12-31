@@ -692,7 +692,7 @@ def component_catalog(
             "installable": False,
             "requiresPolkit": True,
             "actionType": "",
-            "manualCommand": system_packages.shown_command("sandbox"),
+            "manualCommand": package_command("sandbox", family),
         },
         {
             "id": "portal",

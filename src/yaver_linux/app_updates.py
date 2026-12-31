@@ -137,7 +137,7 @@ DEFER_HOURS = 24
 RESCUE_WAIT_S = 30.0
 # Kurtarmayı, yedekteki eski sürüm değil, bunu bilen sürümün kendi kodu yapar.
 RESCUE_DIR = "kurtarici"
-RESCUE_MODULES = ("__init__.py", "app_updates.py", "paths.py", "release_trust_root.py")
+RESCUE_MODULES = ("__init__.py", "app_updates.py", "checked_fetch.py", "paths.py", "release_trust_root.py")
 
 NOTE_SECTIONS_TR = (
     ("Güvenlik iyileştirmeleri", {"güvenlik", "güvenlik iyileştirmeleri", "güvenlik düzeltmeleri", "security", "security fixes"}),
@@ -1265,6 +1265,9 @@ class AppUpdateManager:
 
     def _install_locked(self, info: AppReleaseInfo, _prog: Callable[[float, str], None],
                         cancel_event: threading.Event | None, lock_fd: int) -> AppUpdateResult:
+        if not is_newer_stable(str(info.available_version or ""), self.current_version):
+            return AppUpdateResult(ok=False, previous_version=self.current_version,
+                                   error="Bulunan sürüm kurulu olandan yeni değil; güncellemeleri yeniden denetle.")
         on_disk = _read_version_from_source_tree(self.app_root)
         if on_disk and not is_newer_stable(info.available_version, on_disk):
             return AppUpdateResult(ok=False, previous_version=self.current_version,

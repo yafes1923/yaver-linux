@@ -55,7 +55,7 @@ Rectangle {
         id: column
         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 12
         spacing: 8
-        Text { text: "Her şeyi sil"; color: theme.text; font.pixelSize: 14; font.weight: Font.DemiBold }
+        Text { text: "Her şeyi sil"; color: theme.text; font.pixelSize: 15; font.weight: Font.DemiBold }
         Text {
             Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
             color: theme.muted; font.pixelSize: theme.fontSmall
@@ -102,7 +102,7 @@ Rectangle {
             objectName: "wipeStays"
             visible: card.shown
             Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-            color: theme.muted; font.pixelSize: 11; lineHeight: 1.3
+            color: theme.muted; font.pixelSize: 12; lineHeight: 1.3
             text: "Kalanlar: " + (card.plan && card.plan.stays ? card.plan.stays.join("; ") : "")
                 + ". Koyduğun yasaklar da kalır (" + Number(card.plan ? card.plan.bans || 0 : 0) + "); onları yukarıdaki listeden tek tek kaldırırsın."
                 + (card.plan && card.plan.unknown && card.plan.unknown.length > 0

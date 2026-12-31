@@ -51,6 +51,7 @@ COMPONENT_INFO = {
     "keys": _info("API anahtarlarını KWallet'ta şifreli saklar.", "Anahtar kaydedilemez; anahtar isteyen sağlayıcılar kullanılamaz.", _NONE, "Güvenliği artırır: anahtar düz dosyaya yazılmaz."),
     "sandbox": _info("Araçları ve betikleri dosyalarınızdan yalıtılmış çalıştırır.", "Yalıtım isteyen işler reddedilir.", _LIGHT, "Güvenliği artırır."),
     "portal": _info("Ekran paylaşımı ile fare ve klavye iznini KDE penceresinde size sorar.", "Ekran okuma ve bilgisayar kontrolü çalışmaz.", _LIGHT, "İzin her zaman sizin onayınıza bağlıdır."),
+    "screen": _info("Paylaştığınız ekran görüntüsünü Yaver'e aktarır.", "Ekran okuma ve bilgisayar kontrolü çalışmaz.", _LIGHT, "Yalnız sizin paylaştığınız ekran okunur."),
     "chat": _info("Sorularınızı yanıtlayan yapay zekâ modeline bağlanır.", "Sohbet ve yapay zekâ gerektiren görevler çalışmaz.", _LIGHT, "Yazdıklarınız seçtiğiniz sağlayıcıya gider.", "Aboneliğinizin ya da API hesabınızın sınırı"),
     "voice": _info("Konuşmanızı yazıya çevirir, yanıtları seslendirir.", "Mikrofon ve sesli yanıt çalışmaz; yazışma çalışır.", "Yüksek (yalnız ses kullanılırken)", "Yerel motorda ses bilgisayardan çıkmaz."),
     "piper_model": _info("Türkçe sesli yanıtın ses dosyası.", "Piper ile sesli yanıt verilmez.", "Orta (konuşurken)", "İndirilen dosyanın özeti doğrulanır."),

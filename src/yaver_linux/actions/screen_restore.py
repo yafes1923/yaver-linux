@@ -1,6 +1,7 @@
 """Opaque portal capability storage, never screen contents or monitor names."""
 import json,os,stat,uuid
 from pathlib import Path
+from .. import dbus_wait
 
 # One process per profile may use the single-use KDE restore tokens. A second Controller on the
 # same profile (diagnostics, fixtures) must not take them: a token sent once is gone for everyone.
@@ -24,7 +25,7 @@ def register_portal_app(parent=None):
             _PORTAL_SERVICE, '/org/freedesktop/portal/desktop',
             'org.freedesktop.host.portal.Registry', 'Register')
         message.setArguments([_APP_ID, {}])
-        reply = bus.call(message, timeout=2000)
+        reply = dbus_wait.call(bus, message, 2000)
         _registered_owner = _portal_owner(bus) if _identity_accepted(reply) else ''
 
     if parent is not None:
@@ -89,7 +90,7 @@ def ensure_portal_app_registered(bus=None) -> bool:
             _PORTAL_SERVICE, '/org/freedesktop/portal/desktop',
             'org.freedesktop.host.portal.Registry', 'Register')
         message.setArguments([_APP_ID, {}])
-        reply = bus.call(message, timeout=2000)
+        reply = dbus_wait.call(bus, message, 2000)
         _registered_owner = _portal_owner(bus) if _identity_accepted(reply) else ''
         return bool(_registered_owner)
     except Exception:

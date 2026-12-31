@@ -196,7 +196,7 @@ class SetupHelperTests(unittest.TestCase):
         with mock.patch.object(self.mod, "check_helper_repository"):
             self.mod.import_helpers(str(stage), os.getuid(), repo_dir=repo,
                                     run=self._gpg(lambda _f: self.OWNER, checked))
-        checked = [a for a in checked if a[0] != "/usr/bin/gpg"]
+        checked = [a for a in checked if a[0] == "/usr/bin/pacman-key"]
         self.assertEqual(len(checked), 3)
         self.assertTrue(all(a[:2] == ["/usr/bin/pacman-key", "--verify"] and str(stage) not in a[2] for a in checked))
         self.assertFalse((repo / "apply-signed-helpers.sh").exists())

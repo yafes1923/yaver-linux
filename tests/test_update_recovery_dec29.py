@@ -42,7 +42,7 @@ class UpdateRecoveryTests(Fixture):
         base._make_app_tree(root, version, extra_files={
             "src/yaver_linux/__main__.py": MAIN, "src/yaver_linux/parca.py": f'SURUM = "{version}"\n',
             "docs/a.md": version, "README.md": version, **({"assets/yeni.txt": "yeni"} if version == "0.2.0" else {})})
-        for name in ("app_updates.py", "paths.py", "release_trust_root.py"):
+        for name in ("app_updates.py", "checked_fetch.py", "paths.py", "release_trust_root.py"):
             shutil.copy2(ROOT / "src/yaver_linux" / name, root / "src/yaver_linux" / name)
         shutil.copy2(ROOT / "yaver", root / "yaver")
         return root
@@ -218,7 +218,9 @@ class UpdateRecoveryTests(Fixture):
         tools.mkdir()
         (tools / "notify-send").write_text(f'#!/bin/sh\necho x >> "{self.base}/bildirim"\n')
         (tools / "notify-send").chmod(0o755)
-        env = dict(self.launch_env(), DISPLAY=":9", PATH=f"{tools}:{os.environ['PATH']}")
+        env = dict(self.launch_env(), DISPLAY=":9", WAYLAND_DISPLAY="", PATH=f"{tools}:{os.environ['PATH']}")
+        for k in ("YAVER_NO_DESKTOP_SIDE_EFFECTS", "YAVER_DESKTOP_SIDE_EFFECTS", "QT_QPA_PLATFORM"):
+            env.pop(k, None)
         for args, count in ((["--guardian-daemon"], 0), (["--run-due-jobs"], 0), ([], 1)):
             result = subprocess.run([str(self.app / "yaver"), *args], env=env, capture_output=True, text=True, timeout=60)
             self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)

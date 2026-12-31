@@ -280,7 +280,7 @@ ColumnLayout {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 textFormat: Text.PlainText
-                font.pixelSize: 11
+                font.pixelSize: 12
                 color: theme.muted
                 text: backend.appUpdates && backend.appUpdates.historyText.length > 0
                     ? "Güncelleme geçmişi\n" + backend.appUpdates.historyText : ""

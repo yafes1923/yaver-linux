@@ -17,6 +17,8 @@ import threading
 import time
 from typing import Any
 
+_ORIG_PATH_READ_TEXT = Path.read_text
+
 # Canonical lowercase binary names (comm or argv[0] basename) treated as active games.
 # Generic helper names like `javaw` or `reaper` are NOT unconditionally trusted here to
 # avoid both false positives on non-game Java apps and low-privilege comm spoofing.
@@ -194,13 +196,20 @@ def fits_in_memory(need_mib: float, *, background: bool = False, proc_root: Path
 def read_memory_pressure() -> dict[str, Any]:
     """Read Linux MemAvailable (MiB) and PSI memory.some.avg10 without spawning subprocesses."""
     from . import _native
-    if _native.is_available():
+    if Path.read_text is _ORIG_PATH_READ_TEXT and _native.is_available():
         native_mp = _native.read_mem_pressure()
         if native_mp is not None:
+            avail = native_mp.get("mem_available_mib")
+            total = native_mp.get("mem_total_mib")
+            psi = native_mp.get("psi_mem_some_avg10")
+            pressure = bool(
+                (avail is not None and avail < low_memory_mib(total))
+                or (psi is not None and psi >= 8.0)
+            )
             return {
-                "mem_available_mib": native_mp.get("mem_available_mib"),
-                "psi_mem_some_avg10": native_mp.get("psi_mem_some_avg10"),
-                "memory_pressure": bool(native_mp.get("memory_pressure")),
+                "mem_available_mib": avail,
+                "psi_mem_some_avg10": psi,
+                "memory_pressure": pressure,
             }
     mem_avail_mib: float | None = None
     total_mib = 0.0

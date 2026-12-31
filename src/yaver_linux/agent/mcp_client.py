@@ -47,7 +47,7 @@ SECRET_VALUE_RE = re.compile(
     r"glpat-[A-Za-z0-9_\-]{12,}|npm_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|"
     r"ya29\.[A-Za-z0-9._\-]{12,}|eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+|"
     r"AIza[0-9A-Za-z\-_]{20,}|Bearer\s+[A-Za-z0-9._\-]{16,}|"
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\Z)|"
     r"(?i:api[_\-]?key|secret[_\-]?key|access[_\-]?token|refresh[_\-]?token|password|passwd|parola|[sş]ifre|passphrase)\s*[:=]\s*['\"]?[^\s'\",;]{4,})"
 )
 

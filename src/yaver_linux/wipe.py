@@ -22,6 +22,8 @@ import sys
 import time
 from typing import Any, Iterator
 
+from .db_recovery import connect_readonly
+
 RESULT, LOCK, ORDER_FD = ".wipe-result.json", ".wipe.lock", "YAVER_WIPE_FD"
 WAIT_S = 20.0
 
@@ -149,7 +151,7 @@ def _quoted(name: str) -> str:
 def _rows(path: Path) -> tuple[int, int, int]:
     """(rows that go, rows that stay, of which bans). Reads only."""
     gone = kept = bans = 0
-    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=2.0)) as conn:
+    with closing(connect_readonly(path, timeout=2.0)) as conn:
         for name, kind, _sql in _tables(conn):
             if kind == "virtual":
                 continue  # the same words once more

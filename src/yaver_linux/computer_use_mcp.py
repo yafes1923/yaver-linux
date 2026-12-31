@@ -482,9 +482,14 @@ async def main():
         await Session(proc).serve()
 
 
-if __name__ == "__main__":
+def _cli() -> int:
     try:
         asyncio.run(main())
     except (OSError, ValueError) as error:
         print(error, file=sys.stderr)
-        raise SystemExit(1) from error
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli())

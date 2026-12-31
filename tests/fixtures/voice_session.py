@@ -15,7 +15,7 @@ if os.environ.get('YAVER_REAL_UI')!='1':
     os.environ.update(QT_QPA_PLATFORM='offscreen',QT_QUICK_BACKEND='software')
 from PySide6.QtCore import QTimer,QUrl,QMetaObject
 from PySide6.QtGui import QGuiApplication
-from PySide6.QtQml import QQmlApplicationEngine
+from PySide6.QtQml import QQmlApplicationEngine,qmlRegisterType
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtQuickControls2 import QQuickStyle
 from shiboken6 import delete
@@ -23,6 +23,7 @@ from yaver_linux.controller import Controller
 from yaver_linux.audio.conversation import VoiceConversation
 from yaver_linux.memory_store import MemoryStore
 from yaver_linux.preferences import Preferences
+from yaver_linux.ui.holographic_face import HolographicFaceItem
 from test_voice import FakeAudio,FakeJob,tone
 
 QQuickStyle.setStyle('Basic')
@@ -36,6 +37,7 @@ with tempfile.TemporaryDirectory(prefix='jarvis-five-voice-') as runtime:
     with patch('yaver_linux.controller.VoiceConversation',side_effect=lambda prefs,parent:VoiceConversation(prefs,parent,audio=audio,stt=stt,tts=tts)):
         controller=Controller(Path(runtime))
     voice=controller.voice
+    qmlRegisterType(HolographicFaceItem,'YaverUi',1,0,'HolographicFace')
     engine=QQmlApplicationEngine()
     engine.rootContext().setContextProperty('backend',controller)
     engine.load(QUrl.fromLocalFile(str(ROOT/'src/yaver_linux/ui/Main.qml')))

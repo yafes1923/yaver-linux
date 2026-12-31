@@ -221,53 +221,12 @@ def user_desktop_missing(data_home: Path | None = None) -> bool:
     return not ((icons / "scalable/apps/yaver-linux.svg").is_file() or (icons / "512x512/apps/yaver-linux.png").is_file())
 
 
-def user_desktop_dir() -> Path | None:
-    """Kullanıcının masaüstü klasörü (ör. ~/Masaüstü); yoksa ya da kapatılmışsa None."""
-    home = Path.home()
-    folder = home / "Desktop"
-    config = Path(os.environ.get("XDG_CONFIG_HOME", "") or (home / ".config")) / "user-dirs.dirs"
-    try:
-        for line in config.read_text(encoding="utf-8").splitlines():
-            if line.strip().startswith("XDG_DESKTOP_DIR="):
-                value = line.split("=", 1)[1].strip().strip('"')
-                folder = home / value[6:] if value.startswith("$HOME/") else home if value == "$HOME" else Path(value)
-    except (OSError, UnicodeDecodeError):
-        pass
-    return folder if folder.is_absolute() and folder.is_dir() and folder.resolve() != home.resolve() else None
-
-
-def _shortcut_marker(data_home: Path | None = None) -> Path:
-    xdg_data = data_home or Path(os.environ.get("XDG_DATA_HOME", "") or (Path.home() / ".local/share"))
-    return xdg_data / "yaver-linux" / "masaustu-kisayolu.eklendi"
-
-
-def desktop_shortcut_pending(data_home: Path | None = None) -> bool:
-    """Masaüstü kısayolu daha önce hiç eklenmedi mi? Kullanıcı sildiyse yeniden eklenmez."""
-    return not _shortcut_marker(data_home).exists() and user_desktop_dir() is not None
-
-
-def add_desktop_shortcut(data_home: Path | None = None) -> bool:
-    """Menü kaydını masaüstüne bir kez kopyalar; aynı adlı dosya varsa dokunmaz. Eklediyse True."""
-    marker, folder = _shortcut_marker(data_home), user_desktop_dir()
-    entry = marker.parents[1] / "applications" / "yaver-linux.desktop"
-    if marker.exists() or folder is None or not entry.is_file():
-        return False
-    shortcut = folder / "yaver-linux.desktop"
-    added = not os.path.lexists(shortcut)
-    if added:
-        shutil.copyfile(entry, shortcut)
-        os.chmod(shortcut, 0o755)  # KDE, çalıştırma izni olan kısayolu sormadan açar
-    marker.parent.mkdir(parents=True, exist_ok=True)
-    marker.touch()
-    return added
-
-
 def ensure_user_desktop(data_home: Path | None = None) -> bool:
-    """Menü kaydı, simge ya da (ilk kez) masaüstü kısayolu eksikse kurar; tamamsa dokunmaz. Kurduysa True."""
-    missing = user_desktop_missing(data_home)
-    if missing:
-        install_user_desktop(data_home)
-    return add_desktop_shortcut(data_home) or missing
+    """Menü kaydı ya da simge eksikse kurar; tamamsa hiçbir dosyaya dokunmaz. Kurduysa True."""
+    if not user_desktop_missing(data_home):
+        return False
+    install_user_desktop(data_home)
+    return True
 
 
 def ensure_user_desktop_in_background() -> bool:
@@ -279,7 +238,7 @@ def ensure_user_desktop_in_background() -> bool:
             or os.environ.get("YAVER_DESKTOP_SIDE_EFFECTS") == "0":
         return False
     try:
-        if not user_desktop_missing() and not desktop_shortcut_pending():
+        if not user_desktop_missing():
             return False
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(PACKAGE_DIR.parent), env.get("PYTHONPATH", ""))))
@@ -302,8 +261,6 @@ def main() -> int:
         return 0
     desktop_dst, icon_dst = install_user_desktop(args.data_home, args.exec_path)
     print(f"Kuruldu:\n- {desktop_dst}\n- {icon_dst}")
-    if args.data_home is None and os.environ.get("YAVER_ISOLATED_TEST") != "1" and add_desktop_shortcut():
-        print("- Masaüstü kısayolu")
     return 0
 
 

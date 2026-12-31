@@ -13,6 +13,7 @@ import subprocess
 import time
 from typing import Any
 
+from .. import dbus_wait
 from ..actions.desktop import (
     DesktopRegistry,
     KdeWindowBridge,
@@ -1404,7 +1405,7 @@ class DesktopControlService:
                     dbus_targets.append((app_id_clean, "/MainApplication", "org.qtproject.Qt.QCoreApplication", "quit"))
                 for svc_name, obj_path, iface, meth in dbus_targets:
                     msg = QDBusMessage.createMethodCall(svc_name, obj_path, iface, meth)
-                    rep = bus.call(msg, timeout=800)
+                    rep = dbus_wait.call(bus, msg, 800)
                     if rep.type() != QDBusMessage.MessageType.ErrorMessage:
                         return True
                 return False

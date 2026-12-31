@@ -302,12 +302,12 @@ def sanitize_context_text(text: str, *, max_len: int = 360) -> tuple[str, bool]:
     if _DATA_IMG_RE.search(raw):
         raw = _DATA_IMG_RE.sub("[ekran-görüntüsü-çıkarıldı]", raw)
         flagged = True
-    if SECRET_VALUE_RE.search(raw):
-        raw = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", raw)
-        flagged = True
     masked = mask_secrets(raw)
     if masked != raw:
         raw, flagged = masked, True
+    if SECRET_VALUE_RE.search(raw):
+        raw = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", raw)
+        flagged = True
     raw = mask_personal(raw)
     if _BEARER_RE.search(raw):
         raw = _BEARER_RE.sub("[KİMLİK-MASKELENDİ]", raw)
@@ -1397,8 +1397,8 @@ def build_resume_brief(
     )
 
     body = "\n".join(lines)
-    body = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", body)
     body = mask_secrets(body)
+    body = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", body)
     body = _EMAIL_RE.sub("[EPOSTA-MASKELENDİ]", body)
     if len(body) > max_chars:
         body = body[: max_chars - 1].rstrip() + "…"
@@ -4092,7 +4092,7 @@ class TaskContextStore:
             raw = json.dumps(payload, **json_options)
         # Preserve verified https:// citation URLs (do NOT strip URLs via diagnostics.sanitize),
         # while strictly enforcing secret redaction, control-char stripping, and untrusted-data delimiters!
-        clean_raw = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", raw)
+        clean_raw = SECRET_VALUE_RE.sub("[GİZLİ-MASKELENDİ]", mask_secrets(raw))
         clean_raw = _EMAIL_RE.sub("[EPOSTA-MASKELENDİ]", clean_raw).replace("\x00", "")
         inj_detected = detect_prompt_injection(clean_raw)
         wrapped_text = (

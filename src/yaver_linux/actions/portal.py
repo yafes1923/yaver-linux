@@ -3,6 +3,7 @@ import base64,ctypes,math,os,re,subprocess,threading,time,uuid,struct,selectors
 from contextlib import contextmanager
 from pathlib import Path
 from PySide6.QtCore import QObject,Signal,Slot,QTimer,SLOT,Property,ClassInfo,QMetaType
+from .. import dbus_wait
 from ..security import Mode,PolicyError,require_normal_user
 from .screen_language import vision_intent
 
@@ -995,7 +996,7 @@ def portal_options(bus,options):
     name={0:'zero',1:'one',2:'two',3:'three'}.get(value)
     if name is None:raise PolicyError('Desteklenmeyen portal izin değeri.')
     msg=QDBusMessage.createMethodCall(bus.baseService(),path,'org.freedesktop.DBus.Properties','Get');msg.setArguments(['org.yaverlinux.PortalNumbers',name])
-    reply=bus.call(msg,timeout=1000)
+    reply=dbus_wait.call(bus,msg,1000)
     if reply.type()==QDBusMessage.MessageType.ErrorMessage or not reply.arguments():raise PolicyError('Portal sayısal izin türü doğrulanamadı.')
     boxed=reply.arguments()[0]
    else:boxed=QDBusVariant(value)
@@ -1190,14 +1191,14 @@ class QtPortalTransport(QObject):
   if self.lock_callback:self.lock_callback()
  def reopen_pipewire_remote(self,session_handle='',*,timeout_ms=3000):
   """Open a fresh PipeWire remote fd on an already-authorized active Portal session (no user dialog)."""
-  from PySide6.QtDBus import QDBus,QDBusMessage,QDBusObjectPath
+  from PySide6.QtDBus import QDBusMessage,QDBusObjectPath
   handle=str(session_handle or self.session or '')
   if not handle.startswith('/org/freedesktop/portal/desktop/session/'):
    self.last_error='ScreenCast.OpenPipeWireRemote: geçerli aktif portal oturumu yok.'
    return -1
   msg=QDBusMessage.createMethodCall(self.SERVICE,self.PATH,self.SCREEN,'OpenPipeWireRemote')
   msg.setArguments([QDBusObjectPath(handle),{}])
-  reply=self.bus.call(msg,QDBus.CallMode.Block,max(500,int(timeout_ms or 3000)))
+  reply=dbus_wait.call(self.bus,msg,max(500,int(timeout_ms or 3000)))
   if reply.type()==QDBusMessage.MessageType.ErrorMessage:
    from ..diagnostics import sanitize
    self.last_error=self.SCREEN+'.OpenPipeWireRemote: '+sanitize(reply.errorName()+' '+reply.errorMessage())

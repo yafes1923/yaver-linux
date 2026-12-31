@@ -13,8 +13,14 @@ yaver_args="$*"
 yaver_duramaz() {
     echo "$1" >&2
     # Arka plan servisi yeniden başladıkça bildirim yinelenmesin; pencereyi açan çağrı gösterir.
-    if [[ " $yaver_args " != *" --guardian-daemon "* && " $yaver_args " != *" --run-due-jobs "* && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v notify-send >/dev/null; then
-        timeout 5 notify-send -u critical -a "Yaver Linux" "Yaver açılamadı" "$1" || true
+    if [[ "${YAVER_NO_DESKTOP_SIDE_EFFECTS:-0}" != "1" && "${YAVER_DESKTOP_SIDE_EFFECTS:-1}" != "0" \
+          && "${QT_QPA_PLATFORM:-}" != "offscreen" \
+          && " $yaver_args " != *" --guardian-daemon "* && " $yaver_args " != *" --run-due-jobs "* \
+          && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v notify-send >/dev/null; then
+        yaver_esc="${1//&/\&amp;}"
+        yaver_esc="${yaver_esc//</\&lt;}"
+        yaver_esc="${yaver_esc//>/\&gt;}"
+        timeout 5 notify-send -u critical -a "Yaver Linux" "Yaver açılamadı" "$yaver_esc" || true
     fi
     exit "$2"
 }
