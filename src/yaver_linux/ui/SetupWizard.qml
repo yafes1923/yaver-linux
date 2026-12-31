@@ -17,17 +17,54 @@ UiDialog {
     height: parent ? parent.height : 700
     closePolicy: Popup.NoAutoClose
     anchors.centerIn: parent
+    padding: 0
+    topPadding: 0
+    bottomPadding: 0
+    leftPadding: 0
+    rightPadding: 0
+
+    // Scoped dark navy / anthracite palette local to SetupWizard (shared palette untouched)
+    readonly property QtObject wizPalette: QtObject {
+        readonly property color bgDeep: "#080F1E"
+        readonly property color bgMid: "#0E172B"
+        readonly property color headerBg: "#0A1224"
+        readonly property color sidebarBg: "#111C33"
+        readonly property color sidebarBorder: "#1E2E4E"
+        readonly property color cardBg: "#121E36"
+        readonly property color cardBgAlt: "#0D1629"
+        readonly property color cardSelectedBg: "#162B52"
+        readonly property color cardBorder: "#1F3154"
+        readonly property color cardBorderHover: "#2E4674"
+        readonly property color accentBlue: "#2563EB"
+        readonly property color accentBlueHover: "#3B82F6"
+        readonly property color accentBluePressed: "#1D4ED8"
+        readonly property color accentSoft: "#93C5FD"
+        readonly property color textPrimary: "#F8FAFC"
+        readonly property color textSecondary: "#CBD5E1"
+        readonly property color textMuted: "#94A3B8"
+        readonly property color textSubtle: "#64748B"
+        readonly property color success: "#34D399"
+        readonly property color warning: "#F5B942"
+        readonly property color danger: "#F87171"
+        readonly property color dangerBg: "#2C1620"
+        readonly property color dangerBorder: "#7F1D1D"
+    }
 
     readonly property var wiz: typeof setupWizard !== "undefined" ? setupWizard : null
     readonly property var appBackend: typeof backend !== "undefined" ? backend : null
     readonly property var steps: (wiz && wiz.stepTitles && wiz.stepTitles.length > 0)
         ? wiz.stepTitles
         : ["Hoş geldiniz", "Uyumluluk", "Sağlayıcı", "Bağlantı", "Arama", "Ses", "Ekran ve kontrol", "Muhafız", "Özet"]
+    readonly property var stepIcons: ["home", "settings", "globe", "key", "search", "mic", "screen", "shield", "check"]
+    readonly property string wizardVersion: wiz ? wiz.appVersion : ((appBackend && appBackend.about) ? appBackend.about.appVersion : "0.3.0")
+    readonly property string selectedProfile: (wiz && wiz.installProfile === "minimal") ? "minimal" : "normal"
     property int step: wiz ? wiz.currentStep : 0
     property string componentFilter: "all"
     property int selectedSearchKeyIdx: 0
     property var expandedComponents: ({})
-    readonly property int contentMaxWidth: 960
+    property bool welcomeAdvancedOpen: false
+    property string infoModalMode: ""
+    readonly property int contentMaxWidth: 1020
     readonly property var searchKeyProviders: [
         { id: "serper-search", label: "Google (Serper) · serper.dev" },
         { id: "brave-search", label: "Brave Search · api.search.brave.com" },
@@ -183,7 +220,6 @@ UiDialog {
     }
 
     readonly property var summarySteps: [1, 3, 4, 5, 6, 7]
-    readonly property bool wideStepper: stepperRow.width >= 900
 
     readonly property int missingChecksCount: Math.max(0, allChecks.length - readyChecksCount)
     readonly property int missingRequiredCount: {
@@ -195,7 +231,7 @@ UiDialog {
     }
 
     function toneColor(tone) {
-        return tone === "success" ? theme.success : (tone === "warning" ? theme.warning : (tone === "danger" ? theme.danger : theme.textSecondary))
+        return tone === "success" ? wizPalette.success : (tone === "warning" ? wizPalette.warning : (tone === "danger" ? wizPalette.danger : wizPalette.textSecondary))
     }
 
     function providerSelected(g) {
@@ -269,84 +305,142 @@ UiDialog {
         }
     }
 
-    contentItem: ColumnLayout {
-        spacing: theme.spaceMedium
+    background: Rectangle {
+        color: wizPalette.bgDeep
+        gradient: Gradient {
+            GradientStop { position: 0.0; color: wizPalette.bgMid }
+            GradientStop { position: 1.0; color: wizPalette.bgDeep }
+        }
+        Canvas {
+            id: wizWaveCanvas
+            anchors.fill: parent
+            onWidthChanged: requestPaint()
+            onHeightChanged: requestPaint()
+            onPaint: {
+                const ctx = getContext("2d")
+                ctx.reset()
+                const w = width
+                const h = height
+                if (w <= 0 || h <= 0) return
 
-        // Centered, readable-width container so 1920+ screens stay comfortable and 760px fits cleanly.
-        ColumnLayout {
-            Layout.fillWidth: true
+                const glow = ctx.createRadialGradient(w * 0.88, h * 0.96, 12, w * 0.82, h * 0.92, Math.max(w, h) * 0.44)
+                glow.addColorStop(0.0, "rgba(37, 99, 235, 0.16)")
+                glow.addColorStop(0.55, "rgba(29, 78, 216, 0.06)")
+                glow.addColorStop(1.0, "rgba(8, 15, 30, 0.0)")
+                ctx.fillStyle = glow
+                ctx.fillRect(0, 0, w, h)
+
+                function drawWave(ctrl1X, ctrl1Y, ctrl2X, ctrl2Y, endY, fillAlpha, strokeAlpha, lineW) {
+                    ctx.beginPath()
+                    ctx.moveTo(w * 0.28, h)
+                    ctx.bezierCurveTo(w * ctrl1X, h * ctrl1Y, w * ctrl2X, h * ctrl2Y, w, h * endY)
+                    ctx.lineTo(w, h)
+                    ctx.closePath()
+                    const g = ctx.createLinearGradient(w * 0.35, h, w, h * endY)
+                    g.addColorStop(0.0, "rgba(29, 78, 216, " + (fillAlpha * 0.45) + ")")
+                    g.addColorStop(0.6, "rgba(37, 99, 235, " + fillAlpha + ")")
+                    g.addColorStop(1.0, "rgba(96, 165, 250, " + (fillAlpha * 1.15) + ")")
+                    ctx.fillStyle = g
+                    ctx.fill()
+
+                    ctx.beginPath()
+                    ctx.moveTo(w * 0.28, h)
+                    ctx.bezierCurveTo(w * ctrl1X, h * ctrl1Y, w * ctrl2X, h * ctrl2Y, w, h * endY)
+                    ctx.strokeStyle = "rgba(147, 197, 253, " + strokeAlpha + ")"
+                    ctx.lineWidth = lineW
+                    ctx.stroke()
+                }
+
+                drawWave(0.50, 0.92, 0.72, 0.68, 0.60, 0.10, 0.20, 1.5)
+                drawWave(0.56, 0.96, 0.76, 0.76, 0.72, 0.13, 0.24, 1.2)
+                drawWave(0.64, 0.99, 0.84, 0.84, 0.82, 0.16, 0.28, 1.0)
+            }
+        }
+    }
+
+    header: Rectangle {
+        implicitHeight: 44
+        color: wizPalette.headerBg
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
+            height: 1
+            color: wizPalette.sidebarBorder
+        }
+        RowLayout {
+            anchors { fill: parent; leftMargin: 16; rightMargin: 12 }
+            spacing: 10
+            Image {
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+                source: Qt.resolvedUrl("../assets/yaver-linux.png")
+                sourceSize.width: 40
+                sourceSize.height: 40
+                fillMode: Image.PreserveAspectFit
+                smooth: true
+                mipmap: true
+            }
+            Text {
+                Layout.fillWidth: true
+                text: "Yaver Linux — Kurulum Sihirbazı"
+                textFormat: Text.PlainText
+                color: wizPalette.textPrimary
+                font.pixelSize: 13
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+            Rectangle {
+                objectName: "wizardHeaderCloseBtn"
+                width: 28
+                height: 28
+                radius: 6
+                color: headerCloseMouse.containsMouse ? wizPalette.sidebarBorder : "transparent"
+                Accessible.role: Accessible.Button
+                Accessible.name: "İlerlemeyi kaydet ve kapat"
+                LineIcon {
+                    anchors.centerIn: parent
+                    width: 14
+                    height: 14
+                    kind: "close"
+                    ink: headerCloseMouse.containsMouse ? wizPalette.textPrimary : wizPalette.textMuted
+                }
+                MouseArea {
+                    id: headerCloseMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    enabled: !(wizard.wiz && wizard.wiz.installBusy)
+                    onClicked: {
+                        if (wizard.wiz) wizard.wiz.pauseForLater()
+                        wizard.close()
+                    }
+                }
+            }
+        }
+    }
+
+    contentItem: RowLayout {
+        spacing: 0
+
+        // 1. Left vertical sidebar (steps with connector lines + version/license/release notes footer)
+        Rectangle {
+            objectName: "wizardSidebar"
             Layout.fillHeight: true
-            Layout.maximumWidth: wizard.contentMaxWidth
-            Layout.alignment: Qt.AlignHCenter
-            spacing: theme.spaceMedium
+            Layout.preferredWidth: wizard.width < 880 ? 196 : 232
+            color: wizPalette.sidebarBg
 
-        // 1. Stepper header: real progress bar + non-truncating step pills
-        ColumnLayout {
-            Layout.fillWidth: true
-            spacing: theme.spaceSmall
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: theme.spaceSmall
-                Text {
-                    objectName: "wizardStepCounter"
-                    text: "Adım " + (wizard.step + 1) + " / " + wizard.steps.length + " · " + wizard.steps[wizard.step]
-                    color: theme.text
-                    font.pixelSize: theme.fontBody
-                    font.weight: Font.DemiBold
-                }
-                Rectangle {
-                    visible: Boolean(wizard.wiz && wizard.wiz.resumed)
-                    radius: theme.radiusControl
-                    implicitHeight: 22
-                    implicitWidth: resumeLbl.implicitWidth + 14
-                    color: theme.selectedBg
-                    border.width: 1
-                    border.color: theme.accentBorder
-                    Text {
-                        id: resumeLbl
-                        anchors.centerIn: parent
-                        text: "Kaldığı yerden devam"
-                        color: theme.accentSoft
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                    }
-                }
-                Item { Layout.fillWidth: true }
-                Rectangle {
-                    visible: wizard.allChecks.length > 0
-                    radius: theme.radiusControl
-                    implicitHeight: 22
-                    implicitWidth: compChipLbl.implicitWidth + 14
-                    color: wizard.missingRequiredCount > 0 ? theme.surface : theme.background
-                    border.width: 1
-                    border.color: wizard.missingRequiredCount > 0 ? theme.warning : theme.borderSubtle
-                    Text {
-                        id: compChipLbl
-                        anchors.centerIn: parent
-                        text: wizard.readyChecksCount + "/" + wizard.allChecks.length + " bileşen hazır"
-                        color: wizard.missingRequiredCount > 0 ? theme.warning : theme.textSecondary
-                        font.pixelSize: 12
-                        font.weight: Font.Medium
-                    }
-                }
+            Rectangle {
+                anchors { top: parent.top; bottom: parent.bottom; right: parent.right }
+                width: 1
+                color: wizPalette.sidebarBorder
             }
-            UiProgress {
-                Layout.fillWidth: true
-                from: 0
-                to: Math.max(1, wizard.steps.length - 1)
-                value: wizard.step
-            }
-            RowLayout {
-                id: stepperRow
-                Layout.fillWidth: true
-                spacing: wizard.wideStepper ? 5 : 6
-                Item {
-                    visible: !wizard.wideStepper
-                    Layout.fillWidth: true
-                }
+
+            ColumnLayout {
+                anchors { fill: parent; topMargin: 16; bottomMargin: 14; leftMargin: 12; rightMargin: 12 }
+                spacing: 4
+
                 Repeater {
                     model: wizard.steps
-                    delegate: Rectangle {
+                    delegate: Item {
                         id: stepPill
                         required property int index
                         required property string modelData
@@ -356,254 +450,756 @@ UiDialog {
                         readonly property var st: wizard.stepStatus(index)
                         readonly property bool reallyDone: visited && st.tone === "success"
                         readonly property bool hasWarning: visited && st.tone === "warning"
-                        readonly property bool showLabel: wizard.wideStepper || active
-                        Layout.fillWidth: wizard.wideStepper
-                        Layout.preferredWidth: pillContent.implicitWidth + (showLabel ? 16 : 18)
-                        Layout.minimumWidth: showLabel ? (pillContent.implicitWidth + 10) : 30
-                        height: 32
-                        radius: theme.radiusControl
-                        color: active ? theme.accent : (reallyDone ? theme.selectedBg : (visited ? theme.surface : theme.background))
-                        border.width: stepPill.activeFocus ? 2 : 1
-                        border.color: stepPill.activeFocus
-                            ? (active ? theme.text : theme.accent)
-                            : (active ? theme.accent : (reallyDone ? theme.accentBorder : (hasWarning ? theme.warning : (visited ? theme.border : theme.borderSubtle))))
+                        Layout.fillWidth: true
+                        implicitHeight: 38
                         activeFocusOnTab: !(wizard.wiz && wizard.wiz.installBusy)
                         Accessible.role: Accessible.Button
                         Accessible.name: (index + 1) + ". " + modelData + (active ? " (şu anki adım)" : (reallyDone ? " (tamam)" : (hasWarning ? " (eksik veya doğrulanmadı)" : (visited ? " (gezildi)" : ""))))
                         Keys.onReturnPressed: if (!(wizard.wiz && wizard.wiz.installBusy)) wizard.goToStep(index)
                         Keys.onSpacePressed: if (!(wizard.wiz && wizard.wiz.installBusy)) wizard.goToStep(index)
-                        Loader {
+
+                        // Vertical connector line between circular step nodes
+                        Rectangle {
+                            visible: stepPill.index < wizard.steps.length - 1
+                            z: 0
+                            x: 20.5
+                            y: 31
+                            width: 1.5
+                            height: 18
+                            color: stepPill.visited ? wizPalette.accentBlue : wizPalette.sidebarBorder
+                        }
+
+                        Rectangle {
+                            z: 1
                             anchors.fill: parent
-                            active: !stepPill.showLabel && pillMouse.containsMouse
-                            sourceComponent: UiTooltip { visible: true; text: (stepPill.index + 1) + ". " + stepPill.modelData }
-                        }
-                        Row {
-                            id: pillContent
-                            anchors.centerIn: parent
-                            spacing: 4
-                            LineIcon {
-                                visible: !stepPill.active && stepPill.reallyDone
-                                width: 11; height: 11
-                                anchors.verticalCenter: parent.verticalCenter
-                                kind: "check"
-                                ink: theme.success
+                            radius: 10
+                            gradient: stepPill.active ? activeStepGrad : null
+                            color: stepPill.active ? wizPalette.accentBlue : (pillMouse.containsMouse ? "#172542" : "transparent")
+                            border.width: stepPill.activeFocus ? 1.5 : 0
+                            border.color: wizPalette.accentSoft
+                            Gradient {
+                                id: activeStepGrad
+                                orientation: Gradient.Horizontal
+                                GradientStop { position: 0.0; color: "#2563EB" }
+                                GradientStop { position: 1.0; color: "#1D4ED8" }
                             }
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: stepPill.showLabel ? ((stepPill.index + 1) + ". " + stepPill.modelData) : String(stepPill.index + 1)
-                                color: stepPill.active
-                                    ? theme.accentTextOn
-                                    : (stepPill.reallyDone ? theme.accentSoft : (stepPill.hasWarning ? theme.warning : (stepPill.visited ? theme.textSecondary : theme.muted)))
-                                font.pixelSize: wizard.wideStepper ? 11 : theme.fontSmall
-                                font.weight: stepPill.active ? Font.DemiBold : (stepPill.reallyDone ? Font.Medium : Font.Normal)
+
+                            RowLayout {
+                                anchors { fill: parent; leftMargin: 9; rightMargin: 10 }
+                                spacing: 10
+
+                                Rectangle {
+                                    Layout.preferredWidth: 24
+                                    Layout.preferredHeight: 24
+                                    radius: 12
+                                    color: stepPill.active
+                                        ? "#1D4ED8"
+                                        : (stepPill.reallyDone ? "#11333A" : (stepPill.hasWarning ? "#332814" : "#152340"))
+                                    border.width: 1.2
+                                    border.color: stepPill.active
+                                        ? "#93C5FD"
+                                        : (stepPill.reallyDone ? wizPalette.success : (stepPill.hasWarning ? wizPalette.warning : (stepPill.visited ? wizPalette.accentBlue : "#2A3E66")))
+
+                                    LineIcon {
+                                        anchors.centerIn: parent
+                                        width: 12
+                                        height: 12
+                                        kind: (!stepPill.active && stepPill.reallyDone)
+                                            ? "check"
+                                            : (wizard.stepIcons[stepPill.index] || "info")
+                                        ink: stepPill.active
+                                            ? "#FFFFFF"
+                                            : (stepPill.reallyDone ? wizPalette.success : (stepPill.hasWarning ? wizPalette.warning : (stepPill.visited ? wizPalette.accentSoft : wizPalette.textMuted)))
+                                    }
+                                }
+
+                                Text {
+                                    Layout.fillWidth: true
+                                    text: stepPill.modelData
+                                    textFormat: Text.PlainText
+                                    elide: Text.ElideRight
+                                    color: stepPill.active
+                                        ? "#FFFFFF"
+                                        : (stepPill.reallyDone ? wizPalette.textPrimary : (stepPill.hasWarning ? wizPalette.warning : (stepPill.visited ? wizPalette.textSecondary : wizPalette.textMuted)))
+                                    font.pixelSize: 13
+                                    font.weight: stepPill.active ? Font.DemiBold : Font.Medium
+                                }
                             }
                         }
+
                         MouseArea {
                             id: pillMouse
                             anchors.fill: parent
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             enabled: !(wizard.wiz && wizard.wiz.installBusy)
-                            onClicked: wizard.goToStep(index)
+                            onClicked: wizard.goToStep(stepPill.index)
                         }
                     }
                 }
-                Item {
-                    visible: !wizard.wideStepper
+
+                Item { Layout.fillHeight: true }
+
+                Rectangle {
                     Layout.fillWidth: true
+                    height: 1
+                    color: wizPalette.sidebarBorder
+                    Layout.bottomMargin: 6
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.leftMargin: 6
+                    Layout.rightMargin: 6
+                    spacing: 4
+
+                    Text {
+                        objectName: "wizardSidebarVersion"
+                        text: "Yaver v" + wizard.wizardVersion
+                        textFormat: Text.PlainText
+                        color: wizPalette.textSecondary
+                        font.pixelSize: 12
+                        font.weight: Font.Medium
+                    }
+
+                    Row {
+                        spacing: 6
+                        Text {
+                            objectName: "wizardLicenseLink"
+                            text: "Lisans"
+                            color: licMouse.containsMouse ? wizPalette.accentSoft : wizPalette.textMuted
+                            font.pixelSize: 12
+                            font.underline: true
+                            Accessible.role: Accessible.Link
+                            Accessible.name: "Lisans bilgilerini görüntüle"
+                            MouseArea {
+                                id: licMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    wizard.infoModalMode = "license"
+                                    wizInfoDialog.open()
+                                }
+                            }
+                        }
+                        Text {
+                            text: "•"
+                            color: wizPalette.textSubtle
+                            font.pixelSize: 12
+                        }
+                        Text {
+                            objectName: "wizardReleaseNotesLink"
+                            text: "Sürüm Notları"
+                            color: notesMouse.containsMouse ? wizPalette.accentSoft : wizPalette.textMuted
+                            font.pixelSize: 12
+                            font.underline: true
+                            Accessible.role: Accessible.Link
+                            Accessible.name: "Sürüm notlarını görüntüle"
+                            MouseArea {
+                                id: notesMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    wizard.infoModalMode = "notes"
+                                    wizInfoDialog.open()
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Live status / error / rollback banner (shown only when present)
-        Rectangle {
-            objectName: "wizardFeedbackBanner"
-            readonly property string errMsg: wizard.wiz ? wizard.wiz.lastError : ""
-            readonly property string noteMsg: wizard.wiz ? wizard.wiz.lastNotice : ""
-            visible: errMsg.length > 0 || noteMsg.length > 0
-            Layout.fillWidth: true
-            implicitHeight: fbRow.implicitHeight + 16
-            radius: theme.radiusControl
-            color: errMsg.length > 0 ? theme.dangerBg : theme.selectedBg
-            border.width: 1
-            border.color: errMsg.length > 0 ? theme.dangerBorder : theme.accentBorder
-            RowLayout {
-                id: fbRow
-                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
-                spacing: theme.spaceSmall
-                LineIcon {
-                    Layout.preferredWidth: 16; Layout.preferredHeight: 16
-                    kind: parent.parent.errMsg.length > 0 ? "alert" : "info"
-                    ink: parent.parent.errMsg.length > 0 ? theme.danger : theme.accent
-                }
-                Text {
-                    objectName: "wizardFeedbackText"
-                    Layout.fillWidth: true
-                    wrapMode: Text.WordWrap
-                    textFormat: Text.PlainText
-                    text: parent.parent.errMsg.length > 0 ? parent.parent.errMsg : parent.parent.noteMsg
-                    color: parent.parent.errMsg.length > 0 ? theme.danger : theme.text
-                    font.pixelSize: theme.fontSmall
-                }
-                ActionButton {
-                    text: "Kapat"
-                    compact: true
-                    quiet: true
-                    onClicked: if (wizard.wiz) wizard.wiz.clearNotices()
-                }
-            }
-        }
-
-        // 3. Main scrollable step viewport (responsive height; never overflows footer)
-        SurfaceCard {
+        // 2. Right main workspace (status bar + feedback banner + 9-step StackLayout)
+        ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.minimumHeight: 200
-            clip: true
-            radius: theme.radiusCard
-            color: theme.surfaceAlt
+            spacing: theme.spaceSmall
 
-            StackLayout {
-                anchors { fill: parent; margins: theme.tilePadding }
-                currentIndex: wizard.step
+            Item {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                ColumnLayout {
+                    anchors { fill: parent; topMargin: 16; bottomMargin: 10; leftMargin: wizard.width < 880 ? 16 : 28; rightMargin: wizard.width < 880 ? 16 : 28 }
+                    spacing: theme.spaceSmall
+
+                    // Top compact progress & step counter
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: theme.spaceSmall
+                            Text {
+                                objectName: "wizardStepCounter"
+                                text: "Adım " + (wizard.step + 1) + " / " + wizard.steps.length + " · " + wizard.steps[wizard.step]
+                                color: wizPalette.textSecondary
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                            Rectangle {
+                                visible: Boolean(wizard.wiz && wizard.wiz.resumed)
+                                radius: 6
+                                implicitHeight: 22
+                                implicitWidth: resumeLbl.implicitWidth + 14
+                                color: wizPalette.cardSelectedBg
+                                border.width: 1
+                                border.color: wizPalette.accentBlue
+                                Text {
+                                    id: resumeLbl
+                                    anchors.centerIn: parent
+                                    text: "Kaldığı yerden devam"
+                                    color: wizPalette.accentSoft
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                }
+                            }
+                            Item { Layout.fillWidth: true }
+                            Rectangle {
+                                visible: wizard.allChecks.length > 0
+                                radius: 6
+                                implicitHeight: 22
+                                implicitWidth: compChipLbl.implicitWidth + 14
+                                color: wizPalette.cardBg
+                                border.width: 1
+                                border.color: wizard.missingRequiredCount > 0 ? wizPalette.warning : wizPalette.cardBorder
+                                Text {
+                                    id: compChipLbl
+                                    anchors.centerIn: parent
+                                    text: wizard.readyChecksCount + "/" + wizard.allChecks.length + " bileşen hazır"
+                                    color: wizard.missingRequiredCount > 0 ? wizPalette.warning : wizPalette.textSecondary
+                                    font.pixelSize: 12
+                                    font.weight: Font.Medium
+                                }
+                            }
+                        }
+                        ProgressBar {
+                            id: stepProgressBar
+                            Layout.fillWidth: true
+                            from: 0
+                            to: Math.max(1, wizard.steps.length - 1)
+                            value: wizard.step
+                            implicitHeight: 6
+                            background: Rectangle {
+                                radius: 3
+                                color: wizPalette.cardBg
+                                border.width: 1
+                                border.color: wizPalette.sidebarBorder
+                            }
+                            contentItem: Item {
+                                clip: true
+                                Rectangle {
+                                    width: parent.width * stepProgressBar.visualPosition
+                                    height: parent.height
+                                    radius: 3
+                                    color: wizPalette.accentBlue
+                                }
+                            }
+                        }
+                    }
+
+                    // Live status / error / rollback banner (shown only when present)
+                    Rectangle {
+                        objectName: "wizardFeedbackBanner"
+                        readonly property string errMsg: wizard.wiz ? wizard.wiz.lastError : ""
+                        readonly property string noteMsg: wizard.wiz ? wizard.wiz.lastNotice : ""
+                        visible: errMsg.length > 0 || noteMsg.length > 0
+                        Layout.fillWidth: true
+                        implicitHeight: fbRow.implicitHeight + 14
+                        radius: theme.radiusControl
+                        color: errMsg.length > 0 ? wizPalette.dangerBg : wizPalette.cardSelectedBg
+                        border.width: 1
+                        border.color: errMsg.length > 0 ? wizPalette.dangerBorder : wizPalette.accentBlue
+                        RowLayout {
+                            id: fbRow
+                            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
+                            spacing: theme.spaceSmall
+                            LineIcon {
+                                Layout.preferredWidth: 16; Layout.preferredHeight: 16
+                                kind: parent.parent.errMsg.length > 0 ? "alert" : "info"
+                                ink: parent.parent.errMsg.length > 0 ? wizPalette.danger : wizPalette.accentSoft
+                            }
+                            Text {
+                                objectName: "wizardFeedbackText"
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                                textFormat: Text.PlainText
+                                text: parent.parent.errMsg.length > 0 ? parent.parent.errMsg : parent.parent.noteMsg
+                                color: parent.parent.errMsg.length > 0 ? wizPalette.danger : wizPalette.textPrimary
+                                font.pixelSize: 12
+                            }
+                            ActionButton {
+                                text: "Kapat"
+                                compact: true
+                                quiet: true
+                                onClicked: if (wizard.wiz) wizard.wiz.clearNotices()
+                            }
+                        }
+                    }
+
+                    // Main 9-step scrollable viewport
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        Layout.minimumHeight: 200
+                        clip: true
+
+                        StackLayout {
+                            anchors.fill: parent
+                            currentIndex: wizard.step
 
                 // =============================================================
-                // STEP 0 — HOŞ GELDİNİZ (Kısa tanıtım)
+                // STEP 0 — HOŞ GELDİNİZ (Modern KDE Plasma dark navy karşılama)
                 // =============================================================
                 UiScrollView {
                     id: welcomeScroll
                     clip: true
                     contentWidth: availableWidth
                     ColumnLayout {
+                        id: welcomeRoot
                         width: Math.max(240, welcomeScroll.availableWidth - 6)
-                        spacing: theme.gap
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 4
-                            Text {
-                                objectName: "wizardWelcomeTitle"
-                                text: "Yaver Linux'a hoş geldiniz"
-                                color: theme.text
-                                font.pixelSize: theme.fontTitle
-                                font.weight: Font.DemiBold
-                            }
-                            Text {
-                                Layout.fillWidth: true
-                                wrapMode: Text.WordWrap
-                                color: theme.textSecondary
-                                font.pixelSize: theme.fontBody
-                                lineHeight: 1.4
-                                text: "Yaver, KDE Plasma masaüstünüz için Türkçe konuşan bir yapay zekâ yardımcısıdır: soru yanıtlar, internetten kaynaklı araştırma yapar, sistemi izler ve izin verdiğiniz ölçüde bilgisayarınızda iş yapar."
-                            }
-                        }
+                        spacing: 16
 
                         GridLayout {
                             Layout.fillWidth: true
-                            columns: width >= 540 ? 2 : 1
-                            columnSpacing: theme.spaceMedium
-                            rowSpacing: theme.spaceMedium
-                            Repeater {
-                                model: [
-                                    { icon: "layers", title: "Sistem ve bileşenler", text: "Donanım uyumluluğunu ve eksik bileşenleri tek ekranda görün; isterseniz tek tıkla kurun." },
-                                    { icon: "globe", title: "Yapay zekâ ve arama", text: "Abonelik hesabınız, ücretsiz modeller veya API anahtarıyla başlayın. Ücretli anahtar zorunlu değildir." },
-                                    { icon: "mic", title: "Ses ve ekran kontrolü", text: "Mikrofon, Türkçe sesli yanıt ve KDE izinli ekran paylaşımı tamamen isteğe bağlıdır." },
-                                    { icon: "shield", title: "Muhafız ve gizlilik", text: "Anahtarlar yalnız KWallet'ta saklanır. Sistem ve kök izinleri her zaman onayınıza bağlıdır." }
-                                ]
-                                delegate: Rectangle {
-                                    required property var modelData
+                            Layout.topMargin: welcomeRoot.width >= 660 ? 12 : 4
+                            columns: welcomeRoot.width >= 660 ? 2 : 1
+                            columnSpacing: 28
+                            rowSpacing: 20
+
+                            // Left column: Yaver brand, Hoş Geldiniz, profile cards, Kurulumu Başlat, Gelişmiş Ayarlar
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.alignment: Qt.AlignTop
+                                spacing: 14
+
+                                RowLayout {
+                                    spacing: 12
+                                    Image {
+                                        Layout.preferredWidth: 42
+                                        Layout.preferredHeight: 42
+                                        source: Qt.resolvedUrl("../assets/yaver-linux.png")
+                                        sourceSize.width: 84
+                                        sourceSize.height: 84
+                                        fillMode: Image.PreserveAspectFit
+                                        smooth: true
+                                        mipmap: true
+                                    }
+                                    Text {
+                                        text: "Yaver"
+                                        color: wizPalette.textPrimary
+                                        font.pixelSize: 22
+                                        font.weight: Font.Bold
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 6
+                                    Text {
+                                        objectName: "wizardWelcomeTitle"
+                                        text: "Hoş Geldiniz"
+                                        color: wizPalette.textPrimary
+                                        font.pixelSize: theme.fontGreeting
+                                        font.weight: Font.Bold
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        color: wizPalette.textSecondary
+                                        font.pixelSize: 13
+                                        lineHeight: 1.4
+                                        text: "Yaver'i sisteminize kurarak yapay zekâ destekli masaüstü asistanınızı kullanmaya başlayın."
+                                    }
+                                }
+
+                                // Two profile cards: Önerilen Kurulum (default) & Minimal Kurulum
+                                component ProfileChoiceCard : Rectangle {
+                                    id: profileCard
+                                    required property string profileKey
+                                    required property string profileTitle
+                                    required property string profileText
+                                    readonly property bool chosen: wizard.selectedProfile === profileKey
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
-                                    implicitHeight: wCardRow.implicitHeight + theme.tilePadding * 2 - 4
-                                    radius: theme.radius
-                                    color: theme.surface
-                                    border.width: 1
-                                    border.color: theme.borderSubtle
-                                    RowLayout {
-                                        id: wCardRow
-                                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: theme.tilePadding - 2 }
-                                        spacing: theme.spaceMedium
-                                        Rectangle {
-                                            Layout.preferredWidth: 34; Layout.preferredHeight: 34
-                                            Layout.alignment: Qt.AlignTop
-                                            radius: theme.radiusControl
-                                            color: theme.background
-                                            border.width: 1
-                                            border.color: theme.accentBorder
+                                    implicitHeight: profileCol.implicitHeight + 28
+                                    radius: 12
+                                    color: chosen ? wizPalette.cardSelectedBg : wizPalette.cardBg
+                                    border.width: chosen ? 1.5 : 1
+                                    border.color: chosen ? wizPalette.accentBlue : (cardHover.containsMouse ? wizPalette.cardBorderHover : wizPalette.cardBorder)
+                                    activeFocusOnTab: !(wizard.wiz && wizard.wiz.installBusy)
+                                    Accessible.role: Accessible.RadioButton
+                                    Accessible.name: profileTitle + (chosen ? " (seçili)" : "")
+                                    Keys.onReturnPressed: if (wizard.wiz) wizard.wiz.setInstallProfile(profileKey)
+                                    Keys.onSpacePressed: if (wizard.wiz) wizard.wiz.setInstallProfile(profileKey)
+
+                                    ColumnLayout {
+                                        id: profileCol
+                                        anchors { left: parent.left; right: parent.right; top: parent.top; margins: 14 }
+                                        spacing: 8
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 12
+
+                                            Rectangle {
+                                                width: 18
+                                                height: 18
+                                                radius: 9
+                                                color: profileCard.chosen ? wizPalette.accentBlue : "transparent"
+                                                border.width: 1.5
+                                                border.color: profileCard.chosen ? wizPalette.accentSoft : wizPalette.textSubtle
+                                                Rectangle {
+                                                    visible: profileCard.chosen
+                                                    anchors.centerIn: parent
+                                                    width: 7
+                                                    height: 7
+                                                    radius: 3.5
+                                                    color: "#FFFFFF"
+                                                }
+                                            }
+
                                             LineIcon {
-                                                anchors.centerIn: parent
-                                                width: 16; height: 16
-                                                kind: modelData.icon
-                                                ink: theme.accent
+                                                visible: profileCard.profileKey !== "minimal"
+                                                width: 18
+                                                height: 18
+                                                kind: "layers"
+                                                ink: wizPalette.textPrimary
+                                            }
+
+                                            Canvas {
+                                                visible: profileCard.profileKey === "minimal"
+                                                width: 18
+                                                height: 18
+                                                onPaint: {
+                                                    const c = getContext("2d")
+                                                    c.reset()
+                                                    c.scale(width / 24, height / 24)
+                                                    c.strokeStyle = wizPalette.textPrimary
+                                                    c.lineWidth = 1.7
+                                                    c.lineCap = "round"
+                                                    c.lineJoin = "round"
+                                                    c.beginPath()
+                                                    c.moveTo(19, 5)
+                                                    c.bezierCurveTo(11, 5, 5, 10, 5, 17)
+                                                    c.bezierCurveTo(5, 18.5, 6, 19, 7, 19)
+                                                    c.bezierCurveTo(14, 19, 19, 13, 19, 5)
+                                                    c.closePath()
+                                                    c.stroke()
+                                                    c.beginPath()
+                                                    c.moveTo(4, 20)
+                                                    c.quadraticCurveTo(10, 14, 15, 9)
+                                                    c.stroke()
+                                                }
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            text: profileCard.profileTitle
+                                            color: wizPalette.textPrimary
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                        }
+
+                                        Text {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            text: profileCard.profileText
+                                            color: wizPalette.textSecondary
+                                            font.pixelSize: 12
+                                            lineHeight: 1.35
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: cardHover
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        enabled: !(wizard.wiz && wizard.wiz.installBusy)
+                                        onClicked: if (wizard.wiz) wizard.wiz.setInstallProfile(profileCard.profileKey)
+                                    }
+                                }
+
+                                GridLayout {
+                                    objectName: "wizardInstallProfiles"
+                                    Layout.fillWidth: true
+                                    Layout.topMargin: 4
+                                    columns: width >= 380 ? 2 : 1
+                                    columnSpacing: 12
+                                    rowSpacing: 10
+
+                                    ProfileChoiceCard {
+                                        objectName: "wizardProfile_normal"
+                                        profileKey: "normal"
+                                        profileTitle: "Önerilen Kurulum"
+                                        profileText: "Tüm özellikler, güvenlik ve sistem entegrasyonu ile tam kurulum."
+                                    }
+
+                                    ProfileChoiceCard {
+                                        objectName: "wizardProfile_minimal"
+                                        profileKey: "minimal"
+                                        profileTitle: "Minimal Kurulum"
+                                        profileText: "Daha az kaynak kullanımı, temel özellikler."
+                                    }
+                                }
+
+                                // Primary blue action button: Kurulumu Başlat
+                                Rectangle {
+                                    id: startSetupBtn
+                                    objectName: "wizardStartSetupBtn"
+                                    Layout.alignment: Qt.AlignHCenter
+                                    Layout.topMargin: 6
+                                    implicitWidth: Math.max(240, startBtnRow.implicitWidth + 56)
+                                    implicitHeight: 44
+                                    radius: 10
+                                    gradient: Gradient {
+                                        GradientStop { position: 0.0; color: startBtnMouse.containsMouse ? wizPalette.accentBlueHover : wizPalette.accentBlue }
+                                        GradientStop { position: 1.0; color: startBtnMouse.pressed ? wizPalette.accentBluePressed : "#1D4ED8" }
+                                    }
+                                    border.width: startSetupBtn.activeFocus ? 1.5 : 1
+                                    border.color: startSetupBtn.activeFocus ? "#FFFFFF" : "#3B82F6"
+                                    activeFocusOnTab: !(wizard.wiz && wizard.wiz.installBusy)
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: "Kurulumu Başlat"
+                                    Keys.onReturnPressed: startBtnMouse.triggerStart()
+                                    Keys.onSpacePressed: startBtnMouse.triggerStart()
+
+                                    Row {
+                                        id: startBtnRow
+                                        anchors.centerIn: parent
+                                        spacing: 10
+                                        Canvas {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 18
+                                            height: 18
+                                            onPaint: {
+                                                const c = getContext("2d")
+                                                c.reset()
+                                                c.scale(width / 24, height / 24)
+                                                c.strokeStyle = "#FFFFFF"
+                                                c.lineWidth = 1.9
+                                                c.lineCap = "round"
+                                                c.lineJoin = "round"
+                                                c.beginPath()
+                                                c.moveTo(12, 4)
+                                                c.lineTo(12, 15)
+                                                c.moveTo(7.5, 10.5)
+                                                c.lineTo(12, 15)
+                                                c.lineTo(16.5, 10.5)
+                                                c.moveTo(4, 16.5)
+                                                c.lineTo(4, 19.5)
+                                                c.lineTo(20, 19.5)
+                                                c.lineTo(20, 16.5)
+                                                c.stroke()
                                             }
                                         }
-                                        ColumnLayout {
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "Kurulumu Başlat"
+                                            color: "#FFFFFF"
+                                            font.pixelSize: 15
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: startBtnMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        enabled: !(wizard.wiz && wizard.wiz.installBusy)
+                                        function triggerStart() {
+                                            if (wizard.wiz) wizard.wiz.chooseProfile(wizard.selectedProfile)
+                                            wizard.goToStep(1)
+                                        }
+                                        onClicked: triggerStart()
+                                    }
+                                }
+
+                                // Separate Gelişmiş Ayarlar entry
+                                Rectangle {
+                                    objectName: "wizardWelcomeAdvancedBtn"
+                                    Layout.alignment: Qt.AlignHCenter
+                                    implicitWidth: advBtnRow.implicitWidth + 24
+                                    implicitHeight: 32
+                                    radius: 8
+                                    color: advBtnMouse.containsMouse ? "#152340" : "transparent"
+                                    activeFocusOnTab: true
+                                    Accessible.role: Accessible.Button
+                                    Accessible.name: "Gelişmiş Ayarlar"
+                                    Keys.onReturnPressed: wizard.welcomeAdvancedOpen = !wizard.welcomeAdvancedOpen
+                                    Keys.onSpacePressed: wizard.welcomeAdvancedOpen = !wizard.welcomeAdvancedOpen
+                                    Row {
+                                        id: advBtnRow
+                                        anchors.centerIn: parent
+                                        spacing: 8
+                                        LineIcon {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: 15
+                                            height: 15
+                                            kind: "settings"
+                                            ink: wizPalette.textSecondary
+                                        }
+                                        Text {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: "Gelişmiş Ayarlar"
+                                            color: wizPalette.textSecondary
+                                            font.pixelSize: 13
+                                            font.weight: Font.Medium
+                                        }
+                                    }
+                                    MouseArea {
+                                        id: advBtnMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: wizard.welcomeAdvancedOpen = !wizard.welcomeAdvancedOpen
+                                    }
+                                }
+
+                                // Expandable Gelişmiş Ayarlar section (optional addressName + direct component inspection)
+                                Rectangle {
+                                    objectName: "wizardWelcomeAdvancedPanel"
+                                    visible: wizard.welcomeAdvancedOpen
+                                    Layout.fillWidth: true
+                                    implicitHeight: advPanelCol.implicitHeight + 24
+                                    radius: 12
+                                    color: wizPalette.cardBg
+                                    border.width: 1
+                                    border.color: wizPalette.cardBorder
+                                    ColumnLayout {
+                                        id: advPanelCol
+                                        anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
+                                        spacing: 8
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            spacing: 3
                                             Text {
                                                 Layout.fillWidth: true
-                                                text: modelData.title
-                                                color: theme.text
-                                                font.pixelSize: theme.fontBody
+                                                text: "Gelişmiş başlangıç seçenekleri"
+                                                color: wizPalette.textPrimary
+                                                font.pixelSize: 13
                                                 font.weight: Font.DemiBold
-                                                wrapMode: Text.WordWrap
                                             }
-                                            Text {
+                                            ActionButton {
+                                                objectName: "wizardOpenCompatibilityBtn"
+                                                text: "Bileşenleri incele"
+                                                compact: true
+                                                quiet: true
+                                                onClicked: wizard.goToStep(1)
+                                            }
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            color: wizPalette.textSecondary
+                                            font.pixelSize: 12
+                                            text: "Hitap tercihi (isteğe bağlı, boş bırakabilirsiniz): Yaver size nasıl hitap etsin?"
+                                        }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+                                            SettingInput {
+                                                id: wizardWelcomeAddressInput
+                                                objectName: "wizardWelcomeAddressInput"
                                                 Layout.fillWidth: true
-                                                wrapMode: Text.WordWrap
-                                                color: theme.textSecondary
-                                                font.pixelSize: theme.fontSmall
-                                                lineHeight: 1.35
-                                                text: modelData.text
+                                                maximumLength: 60
+                                                text: wizard.appBackend ? wizard.appBackend.addressName : ""
+                                                placeholderText: "Örn. Enes (isteğe bağlı)"
+                                                onAccepted: if (wizard.appBackend) wizard.appBackend.setAddressName(text)
+                                            }
+                                            ActionButton {
+                                                compact: true
+                                                text: "Kaydet"
+                                                enabled: Boolean(wizard.appBackend)
+                                                onClicked: if (wizard.appBackend) wizard.appBackend.setAddressName(wizardWelcomeAddressInput.text)
+                                            }
+                                        }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            wrapMode: Text.WordWrap
+                                            color: wizPalette.textMuted
+                                            font.pixelSize: 12
+                                            text: "Sistem paketleri (Polkit) hiçbir zaman otomatik kurulmaz; gerektiğinde KDE parolanız sorulur. 'Sonra devam et' ile kaldığınız adımdan devam edebilirsiniz."
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Right column: thin vertical divider + 3 concise feature summaries
+                            RowLayout {
+                                Layout.fillWidth: welcomeRoot.width < 660
+                                Layout.preferredWidth: welcomeRoot.width >= 660 ? 336 : -1
+                                Layout.alignment: Qt.AlignVCenter
+                                spacing: 26
+
+                                Rectangle {
+                                    visible: welcomeRoot.width >= 660
+                                    Layout.preferredWidth: 1
+                                    Layout.preferredHeight: 230
+                                    color: wizPalette.sidebarBorder
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 22
+                                    Repeater {
+                                        model: [
+                                            { icon: "screen", title: "Masaüstü Kontrolü", text: "Uygulamaları kullan, görevleri otomatikleştir" },
+                                            { icon: "shield", title: "Güvenlik ve Koruma", text: "Sisteminizi korur, güvenli çalışmayı sağlar" },
+                                            { icon: "pulse", title: "Sistem Sağlığı", text: "Performansı izler, sorunları erkenden tespit eder" }
+                                        ]
+                                        delegate: RowLayout {
+                                            required property var modelData
+                                            Layout.fillWidth: true
+                                            spacing: 14
+                                            Rectangle {
+                                                Layout.preferredWidth: 40
+                                                Layout.preferredHeight: 40
+                                                Layout.alignment: Qt.AlignVCenter
+                                                radius: 10
+                                                color: wizPalette.cardBg
+                                                border.width: 1
+                                                border.color: wizPalette.cardBorder
+                                                LineIcon {
+                                                    anchors.centerIn: parent
+                                                    width: 18
+                                                    height: 18
+                                                    kind: modelData.icon
+                                                    ink: wizPalette.textSecondary
+                                                }
+                                            }
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 3
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.WordWrap
+                                                    text: modelData.title
+                                                    color: wizPalette.textPrimary
+                                                    font.pixelSize: 15
+                                                    font.weight: Font.DemiBold
+                                                }
+                                                Text {
+                                                    Layout.fillWidth: true
+                                                    wrapMode: Text.WordWrap
+                                                    text: modelData.text
+                                                    color: wizPalette.textSecondary
+                                                    font.pixelSize: 12
+                                                    lineHeight: 1.35
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        }
-
-                        Rectangle {
-                            Layout.fillWidth: true
-                            implicitHeight: wStatusRow.implicitHeight + 22
-                            radius: theme.radius
-                            color: theme.background
-                            border.width: 1
-                            border.color: theme.borderSubtle
-                            RowLayout {
-                                id: wStatusRow
-                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
-                                spacing: theme.spaceSmall
-                                LineIcon {
-                                    Layout.preferredWidth: 16; Layout.preferredHeight: 16
-                                    kind: "info"
-                                    ink: theme.accent
-                                }
-                                Text {
-                                    Layout.fillWidth: true
-                                    wrapMode: Text.WordWrap
-                                    color: theme.textSecondary
-                                    font.pixelSize: theme.fontSmall
-                                    lineHeight: 1.35
-                                    text: wizard.allChecks.length > 0
-                                        ? ("İlk taramada " + wizard.readyChecksCount + "/" + wizard.allChecks.length + " bileşen hazır bulundu" + (wizard.missingChecksCount > 0 ? (", " + wizard.missingChecksCount + " bileşen eksik.") : "."))
-                                        : "Kurulum adımlarını istediğiniz sırada geçebilir veya atlayabilirsiniz."
-                                }
-                                Text {
-                                    visible: wizard.missingRequiredCount > 0
-                                    text: wizard.missingRequiredCount + " zorunlu eksik"
-                                    color: theme.warning
-                                    font.pixelSize: theme.fontSmall
-                                    font.weight: Font.DemiBold
-                                }
-                            }
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                            color: theme.muted
-                            font.pixelSize: theme.fontSmall
-                            lineHeight: 1.35
-                            text: "Hiçbir adım zorunlu değildir. 'Sonra devam et' ile çıkarsanız bir sonraki açılışta kaldığınız yerden devam edersiniz; sihirbazı dilediğiniz zaman Ayarlar → Genel → Kurulum sihirbazını aç ile yeniden açabilirsiniz."
                         }
                     }
                 }
@@ -628,7 +1224,7 @@ UiDialog {
                                 Text {
                                     Layout.fillWidth: true
                                     text: "Kurulum türü ve uyumluluk"
-                                    color: theme.text
+                                    color: wizPalette.textPrimary
                                     font.pixelSize: theme.fontTitle
                                     font.weight: Font.DemiBold
                                 }
@@ -637,16 +1233,16 @@ UiDialog {
                                     radius: theme.radiusControl
                                     implicitHeight: 24
                                     implicitWidth: missPillTxt.implicitWidth + 16
-                                    color: wizard.missingChecksCount > 0 ? theme.surface : theme.selectedBg
+                                    color: wizard.missingChecksCount > 0 ? wizPalette.cardBg : wizPalette.cardSelectedBg
                                     border.width: 1
-                                    border.color: wizard.missingRequiredCount > 0 ? theme.warning : (wizard.missingChecksCount > 0 ? theme.border : theme.accentBorder)
+                                    border.color: wizard.missingRequiredCount > 0 ? wizPalette.warning : (wizard.missingChecksCount > 0 ? wizPalette.cardBorder : wizPalette.accentBlue)
                                     Text {
                                         id: missPillTxt
                                         anchors.centerIn: parent
                                         text: wizard.missingChecksCount > 0
                                             ? (wizard.missingChecksCount + " eksik · " + wizard.readyChecksCount + " hazır")
                                             : ("Tümü hazır (" + wizard.readyChecksCount + "/" + wizard.allChecks.length + ")")
-                                        color: wizard.missingRequiredCount > 0 ? theme.warning : (wizard.missingChecksCount > 0 ? theme.textSecondary : theme.success)
+                                        color: wizard.missingRequiredCount > 0 ? wizPalette.warning : (wizard.missingChecksCount > 0 ? wizPalette.textSecondary : wizPalette.success)
                                         font.pixelSize: theme.fontSmall
                                         font.weight: Font.DemiBold
                                     }
@@ -655,93 +1251,64 @@ UiDialog {
                             Text {
                                 Layout.fillWidth: true
                                 wrapMode: Text.WordWrap
-                                color: theme.textSecondary
+                                color: wizPalette.textSecondary
                                 font.pixelSize: theme.fontSmall
-                                text: "Önce kurulum türünü seçin. Eksik bileşenleri tek tıkla kurabilir, ayrıntıları görmek için herhangi bir bileşen kartına tıklayabilirsiniz."
+                                text: "Seçili kurulum profilini buradan değiştirebilir, eksik kullanıcı alanı bileşenlerini tek tıkla kurabilirsiniz. Sistem paketleri (Polkit) yalnız onayınızla kurulur."
                             }
                         }
 
-                        // Normal or minimal: the same two choices as ./kur.sh --normal and --minimal
-                        GridLayout {
-                            objectName: "wizardInstallProfiles"
+                        // Compact selected profile bar (syncs with Step 0 selection)
+                        Rectangle {
                             Layout.fillWidth: true
-                            columns: width < 600 ? 1 : 2
-                            columnSpacing: theme.spaceMedium
-                            rowSpacing: theme.spaceMedium
-                            Repeater {
-                                model: [
-                                    { key: "normal", title: "Normal kurulum (önerilen)",
-                                      text: "Ses tanıma, sesli yanıt ve modelleri, internet araştırması, ekran okuma, masaüstü kontrolü ve Muhafız hazırlanır. Eksik olanlar indirilir." },
-                                    { key: "minimal", title: "Minimal kurulum",
-                                      text: "Düşük donanım için yalnız çekirdek. Ağır bileşenler indirilmez; istediğinizde buradan eklersiniz." }
-                                ]
-                                delegate: Rectangle {
-                                    id: profileCard
-                                    required property var modelData
-                                    readonly property bool chosen: Boolean(wizard.wiz && wizard.wiz.installProfile === modelData.key)
-                                    readonly property bool complete: modelData.key === "normal" && wizard.missingRecommendedInstallableCount === 0
+                            implicitHeight: profBarRow.implicitHeight + 22
+                            radius: 12
+                            color: wizPalette.cardBg
+                            border.width: 1
+                            border.color: wizPalette.cardBorder
+                            RowLayout {
+                                id: profBarRow
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
+                                spacing: 10
+                                LineIcon {
+                                    Layout.preferredWidth: 18; Layout.preferredHeight: 18
+                                    kind: wizard.selectedProfile === "normal" ? "layers" : "sliders"
+                                    ink: wizPalette.accentSoft
+                                }
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    Layout.fillHeight: true
-                                    implicitHeight: profileCol.implicitHeight + theme.tilePadding * 2 - 4
-                                    radius: theme.radius
-                                    color: chosen ? theme.selectedBg : theme.surface
-                                    border.width: chosen ? 1.5 : 1
-                                    border.color: chosen ? theme.accent : theme.borderSubtle
-                                    ColumnLayout {
-                                        id: profileCol
-                                        anchors { fill: parent; margins: theme.tilePadding - 2 }
-                                        spacing: theme.spaceSmall
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: theme.spaceSmall
-                                            Text {
-                                                Layout.fillWidth: true
-                                                wrapMode: Text.WordWrap
-                                                text: profileCard.modelData.title
-                                                color: theme.text
-                                                font.pixelSize: theme.fontBody
-                                                font.weight: Font.DemiBold
-                                            }
-                                            Rectangle {
-                                                visible: profileCard.modelData.key === "normal" && !profileCard.complete
-                                                radius: 6
-                                                implicitHeight: 20
-                                                implicitWidth: normMissTxt.implicitWidth + 10
-                                                color: theme.background
-                                                border.width: 1
-                                                border.color: theme.accentBorder
-                                                Text {
-                                                    id: normMissTxt
-                                                    anchors.centerIn: parent
-                                                    text: wizard.missingRecommendedInstallableCount + " kurulabilir eksik"
-                                                    color: theme.accentSoft
-                                                    font.pixelSize: 12
-                                                    font.weight: Font.Medium
-                                                }
-                                            }
-                                        }
-                                        Text {
-                                            Layout.fillWidth: true
-                                            wrapMode: Text.WordWrap
-                                            text: profileCard.modelData.text
-                                            color: theme.textSecondary
-                                            font.pixelSize: theme.fontSmall
-                                            lineHeight: 1.35
-                                        }
-                                        Item { Layout.fillHeight: true }
-                                        ActionButton {
-                                            objectName: "wizardProfile_" + profileCard.modelData.key
-                                            text: profileCard.complete ? "Tüm standart bileşenler hazır"
-                                                : profileCard.modelData.key === "normal"
-                                                    ? ("Eksikleri kur (" + wizard.missingRecommendedInstallableCount + ")")
-                                                    : profileCard.chosen ? "Seçildi" : "Böyle devam et"
-                                            compact: true
-                                            accentFill: profileCard.modelData.key === "normal" && !profileCard.complete
-                                            quiet: profileCard.modelData.key === "minimal"
-                                            enabled: !profileCard.complete && !(wizard.wiz && wizard.wiz.installBusy)
-                                            onClicked: if (wizard.wiz) wizard.wiz.chooseProfile(profileCard.modelData.key)
-                                        }
+                                    spacing: 2
+                                    Text {
+                                        text: wizard.selectedProfile === "normal" ? "Seçili profil: Önerilen Kurulum" : "Seçili profil: Minimal Kurulum"
+                                        color: wizPalette.textPrimary
+                                        font.pixelSize: 13
+                                        font.weight: Font.DemiBold
                                     }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        color: wizPalette.textSecondary
+                                        font.pixelSize: 12
+                                        text: wizard.selectedProfile === "normal"
+                                            ? (wizard.missingRecommendedInstallableCount === 0
+                                                ? "Tüm önerilen kullanıcı alanı bileşenleri hazır."
+                                                : (wizard.missingRecommendedInstallableCount + " önerilen kullanıcı alanı bileşeni kurulabilir."))
+                                            : "Yalnız çekirdek bileşenler etkin; istediğiniz eklentiyi aşağıdan kurabilirsiniz."
+                                    }
+                                }
+                                ActionButton {
+                                    visible: wizard.missingRecommendedInstallableCount > 0
+                                    text: "Önerilenleri kur (" + wizard.missingRecommendedInstallableCount + ")"
+                                    compact: true
+                                    accentFill: true
+                                    enabled: !(wizard.wiz && wizard.wiz.installBusy)
+                                    onClicked: if (wizard.wiz) wizard.wiz.chooseProfile("normal")
+                                }
+                                ActionButton {
+                                    text: wizard.selectedProfile === "minimal" ? "Önerilen seç" : "Minimal seç"
+                                    compact: true
+                                    quiet: true
+                                    enabled: !(wizard.wiz && wizard.wiz.installBusy)
+                                    onClicked: if (wizard.wiz) wizard.wiz.setInstallProfile(wizard.selectedProfile === "minimal" ? "normal" : "minimal")
                                 }
                             }
                         }
@@ -804,8 +1371,8 @@ UiDialog {
                                 spacing: 2
                                 Text {
                                     text: "Bileşenler ve güvenli kurulum"
-                                    color: theme.text
-                                    font.pixelSize: theme.fontBody + 1
+                                    color: wizPalette.textPrimary
+                                    font.pixelSize: theme.fontHeading
                                     font.weight: Font.DemiBold
                                 }
                                 Text {
@@ -1169,8 +1736,8 @@ UiDialog {
                                 spacing: 2
                                 Text {
                                     text: "Sistem ve donanım özeti"
-                                    color: theme.text
-                                    font.pixelSize: theme.fontBody + 1
+                                    color: wizPalette.textPrimary
+                                    font.pixelSize: theme.fontHeading
                                     font.weight: Font.DemiBold
                                 }
                                 Text {
@@ -1322,11 +1889,11 @@ UiDialog {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 4
-                            Text { text: "Yapay zekâ sağlayıcısını seçin"; color: theme.text; font.pixelSize: theme.fontTitle; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Text { text: "Yapay zekâ sağlayıcısını seçin"; color: wizPalette.textPrimary; font.pixelSize: theme.fontTitle; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap
-                                color: theme.textSecondary; font.pixelSize: theme.fontSmall; lineHeight: 1.35
-                                text: "Abonelik: ChatGPT veya Google hesabınızın aylık planıyla çalışır, istek başına ücret yoktur. API: her istek ayrıca ücretlendirilir (OpenRouter'da yalnız ücretsiz modeller kullanılır). Ücretli API anahtarı zorunlu değildir; seçiminizi daha sonra Ayarlar'dan değiştirebilirsiniz."
+                                color: wizPalette.textSecondary; font.pixelSize: theme.fontSmall; lineHeight: 1.35
+                                text: "Yaver'in yapay zekâ özelliklerini kullanabilmesi için en az bir desteklenen yapay zekâ hesabı bağlantısı gereklidir (Codex, Antigravity agy, OpenRouter ücretsiz veya OpenAI API). Abonelik: ChatGPT veya Google hesabınızın aylık planıyla çalışır, istek başına ücret yoktur. API: her istek ayrıca ücretlendirilir (OpenRouter'da yalnız ücretsiz modeller kullanılır). Ücretli API anahtarı zorunlu değildir; seçiminizi daha sonra Ayarlar'dan değiştirebilirsiniz."
                             }
                         }
 
@@ -1454,11 +2021,37 @@ UiDialog {
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 4
-                            Text { text: "Hesabı bağlayın ve bağlantıyı test edin"; color: theme.text; font.pixelSize: theme.fontTitle; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+                            Text { text: "Hesabı bağlayın ve bağlantıyı test edin"; color: wizPalette.textPrimary; font.pixelSize: theme.fontTitle; font.weight: Font.DemiBold; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
-                                color: theme.textSecondary; font.pixelSize: theme.fontSmall
+                                color: wizPalette.textSecondary; font.pixelSize: theme.fontSmall
                                 text: "Seçili sağlayıcı: " + (wizard.connSummary.provider || "yok") + " · Durum: " + (wizard.appBackend ? wizard.appBackend.status : "")
+                            }
+                        }
+
+                        // Requirement notice: >= 1 supported AI account connection required
+                        Rectangle {
+                            objectName: "wizardAccountRequirementBanner"
+                            visible: !wizard.connSummary.verified
+                            Layout.fillWidth: true
+                            implicitHeight: reqAccCol.implicitHeight + 16
+                            radius: 10
+                            color: wizPalette.cardBg
+                            border.width: 1
+                            border.color: wizPalette.warning
+                            RowLayout {
+                                id: reqAccCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
+                                spacing: 10
+                                LineIcon { Layout.preferredWidth: 16; Layout.preferredHeight: 16; kind: "alert"; ink: wizPalette.warning }
+                                Text {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    color: wizPalette.textSecondary
+                                    font.pixelSize: 12
+                                    lineHeight: 1.35
+                                    text: "En az bir desteklenen yapay zekâ hesabı bağlantısı gereklidir (Codex, agy, OpenRouter ücretsiz veya OpenAI API) ve gerçek bağlantı testi ile doğrulanmalıdır. Şimdi bağlanmak istemiyorsanız 'Sonra devam et' düğmesiyle ilerlemenizi kaydedebilirsiniz."
+                                }
                             }
                         }
 
@@ -1468,8 +2061,8 @@ UiDialog {
                             Layout.fillWidth: true
                             implicitHeight: connSumCol.implicitHeight + 16
                             radius: 12
-                            color: theme.background
-                            border.color: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : theme.border
+                            color: wizPalette.cardBgAlt
+                            border.color: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : wizPalette.cardBorder
                             ColumnLayout {
                                 id: connSumCol
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
@@ -2232,9 +2825,9 @@ UiDialog {
                             Layout.fillWidth: true
                             implicitHeight: finalCol.implicitHeight + 20
                             radius: theme.radius
-                            color: theme.surface
+                            color: wizPalette.cardBg
                             border.width: 1
-                            border.color: wizard.connSummary.verified ? theme.accentBorder : theme.warning
+                            border.color: wizard.connSummary.verified ? wizPalette.accentBlue : wizPalette.warning
                             ColumnLayout {
                                 id: finalCol
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
@@ -2245,30 +2838,81 @@ UiDialog {
                                     LineIcon {
                                         Layout.preferredWidth: 16; Layout.preferredHeight: 16
                                         kind: wizard.connSummary.verified ? "check" : "alert"
-                                        ink: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : theme.warning
+                                        ink: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : wizPalette.warning
                                     }
                                     Text {
                                         objectName: "wizardFinalConnectionText"
                                         Layout.fillWidth: true
                                         wrapMode: Text.WordWrap
                                         textFormat: Text.PlainText
-                                        color: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : theme.warning
+                                        color: wizard.connSummary.verified ? wizard.toneColor(wizard.connSummary.tone) : wizPalette.warning
                                         font.pixelSize: theme.fontSmall
                                         font.weight: Font.DemiBold
                                         text: "Yapay zekâ: " + (wizard.connSummary.provider ? (wizard.connSummary.provider + " · ") : "") + (wizard.connSummary.title || "")
-                                            + (wizard.connSummary.verified ? "" : " — bağlantı doğrulanmadı; Yaver'i açtıktan sonra Ayarlar → Hesaplar ve Abonelikler bölümünden bağlanabilirsiniz.")
+                                            + (wizard.connSummary.verified ? "" : " — bağlantı doğrulanmadı; en az bir desteklenen yapay zekâ hesabı gereklidir. 'Bağlan' ile şimdi ekleyebilir, 'Sonra devam et' ile kaydedip çıkabilir veya Ayarlar → Hesaplar ve Abonelikler bölümünden bağlanabilirsiniz.")
                                     }
                                 }
                                 Text {
                                     Layout.fillWidth: true
                                     wrapMode: Text.WordWrap
                                     textFormat: Text.PlainText
-                                    color: theme.textSecondary
+                                    color: wizPalette.textSecondary
                                     font.pixelSize: 12
                                     lineHeight: 1.4
-                                    text: "Bileşenler: " + wizard.readyChecksCount + "/" + wizard.allChecks.length + " hazır"
+                                    text: "Kurulum profili: " + (wizard.selectedProfile === "minimal" ? "Minimal Kurulum" : "Önerilen Kurulum")
+                                        + " · Bileşenler: " + wizard.readyChecksCount + "/" + wizard.allChecks.length + " hazır"
                                         + (wizard.missingChecksCount > 0 ? (" (" + wizard.missingChecksCount + " eksik)") : "")
                                         + " · Çalışma modu: " + (wizard.appBackend ? wizard.appBackend.mode : "Sadece Öneri")
+                                }
+                            }
+                        }
+
+                        // Optional personalization: Hitap tercihi (addressName)
+                        Rectangle {
+                            objectName: "wizardAddressNameCard"
+                            Layout.fillWidth: true
+                            implicitHeight: addrCol.implicitHeight + 20
+                            radius: 12
+                            color: wizPalette.cardBg
+                            border.width: 1
+                            border.color: wizPalette.cardBorder
+                            ColumnLayout {
+                                id: addrCol
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
+                                spacing: 6
+                                Text {
+                                    text: "Hitap tercihi (isteğe bağlı)"
+                                    color: wizPalette.textPrimary
+                                    font.pixelSize: 13
+                                    font.weight: Font.DemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap
+                                    color: wizPalette.textSecondary
+                                    font.pixelSize: 12
+                                    text: "Yaver'in size nasıl hitap etmesini istersiniz? İsteğe bağlıdır, boş bırakabilirsiniz."
+                                }
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+                                    SettingInput {
+                                        id: wizardAddressNameInput
+                                        objectName: "wizardAddressNameInput"
+                                        Layout.fillWidth: true
+                                        maximumLength: 60
+                                        text: wizard.appBackend ? wizard.appBackend.addressName : ""
+                                        placeholderText: "Örn. Enes (boş bırakılabilir)"
+                                        onAccepted: if (wizard.appBackend) wizard.appBackend.setAddressName(text)
+                                        onActiveFocusChanged: if (!activeFocus && wizard.appBackend) wizard.appBackend.setAddressName(text)
+                                    }
+                                    ActionButton {
+                                        objectName: "wizardSaveAddressNameBtn"
+                                        compact: true
+                                        text: "Kaydet"
+                                        enabled: Boolean(wizard.appBackend)
+                                        onClicked: if (wizard.appBackend) wizard.appBackend.setAddressName(wizardAddressNameInput.text)
+                                    }
                                 }
                             }
                         }
@@ -2442,31 +3086,104 @@ UiDialog {
                             Layout.fillWidth: true
                             implicitHeight: doneNote.implicitHeight + 16
                             radius: 10
-                            color: theme.background
-                            border.color: theme.borderSubtle
+                            color: wizPalette.cardBgAlt
+                            border.color: wizPalette.cardBorder
                             Text {
                                 id: doneNote
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 10 }
                                 wrapMode: Text.WordWrap
-                                color: theme.textSecondary; font.pixelSize: 12
+                                color: wizPalette.textSecondary; font.pixelSize: 12
                                 text: "'Yaver'i başlat' ile sihirbaz kapanır ve sohbet ekranı açılır. Sihirbazı dilediğiniz zaman Ayarlar → Genel → Kurulum sihirbazını aç üzerinden yeniden çalıştırabilirsiniz."
                             }
                         }
                     }
                 }
+                        }
+                    }
+                }
             }
-        }
         }
     }
 
-    footer: Item {
-        implicitHeight: footerRow.implicitHeight + theme.spaceMedium + 6
+    // Inline License & Release Notes viewer (stays scoped inside SetupWizard; no external browser required)
+    Dialog {
+        id: wizInfoDialog
+        objectName: "wizardInfoDialog"
+        parent: wizard.contentItem
+        anchors.centerIn: parent
+        width: Math.min(640, wizard.width - 48)
+        height: Math.min(480, wizard.height - 80)
+        modal: true
+        padding: 18
+        title: wizard.infoModalMode === "license" ? "Lisans Bilgileri (GPL-3.0-or-later)" : ("Sürüm Notları · Yaver v" + wizard.wizardVersion)
+        background: Rectangle {
+            radius: 14
+            color: wizPalette.sidebarBg
+            border.width: 1
+            border.color: wizPalette.cardBorder
+        }
+        header: RowLayout {
+            spacing: 10
+            Text {
+                Layout.fillWidth: true
+                Layout.leftMargin: 18
+                Layout.topMargin: 14
+                text: wizInfoDialog.title
+                color: wizPalette.textPrimary
+                font.pixelSize: 15
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+            ActionButton {
+                Layout.rightMargin: 14
+                Layout.topMargin: 12
+                text: "Kapat"
+                compact: true
+                quiet: true
+                onClicked: wizInfoDialog.close()
+            }
+        }
+        contentItem: ScrollView {
+            clip: true
+            contentWidth: availableWidth
+            Text {
+                objectName: "wizardInfoDialogBody"
+                width: wizInfoDialog.availableWidth - 16
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                color: wizPalette.textSecondary
+                font.pixelSize: 12
+                lineHeight: 1.45
+                text: wizard.infoModalMode === "license"
+                    ? (wizard.wiz ? wizard.wiz.licenseSummary : ((wizard.appBackend && wizard.appBackend.about) ? wizard.appBackend.about.privacySummary : "GPL-3.0-or-later"))
+                    : (wizard.wiz ? wizard.wiz.releaseNotesSummary : ((wizard.appBackend && wizard.appBackend.appUpdates && wizard.appBackend.appUpdates.releaseNotes) ? wizard.appBackend.appUpdates.releaseNotes : "Yaver Linux v" + wizard.wizardVersion))
+            }
+        }
+        footer: RowLayout {
+            Layout.fillWidth: true
+            Item { Layout.fillWidth: true }
+            ActionButton {
+                Layout.rightMargin: 16
+                Layout.bottomMargin: 12
+                text: "Tamam"
+                compact: true
+                accentFill: true
+                onClicked: wizInfoDialog.close()
+            }
+        }
+    }
+
+    footer: Rectangle {
+        implicitHeight: footerRow.implicitHeight + 20
+        color: wizPalette.headerBg
+        Rectangle {
+            anchors { left: parent.left; right: parent.right; top: parent.top }
+            height: 1
+            color: wizPalette.sidebarBorder
+        }
         RowLayout {
             id: footerRow
-            anchors.horizontalCenter: parent.horizontalCenter
-            anchors.top: parent.top
-            anchors.topMargin: 2
-            width: Math.min(parent.width - theme.tilePadding * 2, wizard.contentMaxWidth)
+            anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; leftMargin: 20; rightMargin: 20 }
             spacing: theme.spaceSmall
             ActionButton {
                 objectName: "wizardSkip"
@@ -2496,16 +3213,43 @@ UiDialog {
                 onClicked: wizard.goToStep(wizard.step - 1)
             }
             ActionButton {
+                id: wizardNextBtn
                 objectName: "wizardNext"
                 accentFill: true
                 enabled: !(wizard.wiz && wizard.wiz.installBusy)
                 text: wizard.step === wizard.steps.length - 1 ? "Yaver'i başlat" : "İleri"
+                contentItem: Text {
+                    text: wizardNextBtn.text
+                    textFormat: Text.PlainText
+                    color: "#FFFFFF"
+                    font.pixelSize: 13
+                    font.weight: Font.DemiBold
+                    horizontalAlignment: Text.AlignHCenter
+                    verticalAlignment: Text.AlignVCenter
+                }
+                background: Rectangle {
+                    radius: theme.radiusControl
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: !wizardNextBtn.enabled ? "#1E3A6E" : (wizardNextBtn.hovered ? wizPalette.accentBlueHover : wizPalette.accentBlue) }
+                        GradientStop { position: 1.0; color: !wizardNextBtn.enabled ? "#162B52" : (wizardNextBtn.down ? wizPalette.accentBluePressed : "#1D4ED8") }
+                    }
+                    border.width: wizardNextBtn.activeFocus ? 1.5 : 1
+                    border.color: wizardNextBtn.activeFocus ? "#FFFFFF" : "#3B82F6"
+                }
                 onClicked: {
                     if (wizard.step === wizard.steps.length - 1) {
+                        if (wizard.appBackend && typeof wizardAddressNameInput !== "undefined"
+                            && wizardAddressNameInput.text !== (wizard.appBackend.addressName || "")) {
+                            wizard.appBackend.setAddressName(wizardAddressNameInput.text)
+                        }
                         if (wizard.wiz) wizard.wiz.finish()
                         wizard.close()
                     } else {
+                        var warnAi = (wizard.step === 3 && !wizard.connSummary.verified && wizard.wiz)
                         wizard.goToStep(wizard.step + 1)
+                        if (warnAi) {
+                            wizard.wiz.setNotice("En az bir desteklenen yapay zekâ hesabı bağlanıp doğrulanmalıdır (Codex, agy, OpenRouter ücretsiz veya OpenAI API). Şimdi bağlamak istemiyorsanız 'Sonra devam et' düğmesini kullanabilirsiniz.")
+                        }
                     }
                 }
             }

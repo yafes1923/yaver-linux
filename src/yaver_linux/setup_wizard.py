@@ -10,6 +10,7 @@ Capabilities:
 - Existing profiles without an in-progress wizard state are marked completed silently so the owner's working setup is never interrupted.
 """
 from __future__ import annotations
+from . import __version__ as APP_VERSION
 from .paths import project_root as _yaver_root
 from .paths import is_source_checkout
 from .setup_info import COMPONENT_INFO, PRICE_DATE, SEARCH_GUIDES, distro, package_command, portal_backend
@@ -216,6 +217,7 @@ def _default_state() -> dict[str, Any]:
         "status": "not_started",
         "currentStep": 0,
         "completedSteps": [],
+        "installProfile": "normal",
         "components": {},
         "activeTransaction": None,
         "installHistory": [],
@@ -275,6 +277,8 @@ class WizardStateStore:
             state["completedSteps"] = sorted(x for x in done if 0 <= x < _STEP_COUNT)
         if isinstance(raw.get("components"), dict):
             state["components"] = dict(raw["components"])
+        prof = str(raw.get("installProfile") or "normal")
+        state["installProfile"] = prof if prof in ("normal", "minimal") else "normal"
         if isinstance(raw.get("activeTransaction"), dict):
             state["activeTransaction"] = dict(raw["activeTransaction"])
         if isinstance(raw.get("installHistory"), list):
@@ -1343,6 +1347,7 @@ class SetupWizardBridge(QObject):
         self._install_stage = ""
         self._verify_busy = False
         self._resumed = False
+        self._paused_this_session = False
         self._checks: list[dict[str, Any]] = []
         self._hardware: dict[str, Any] = {}
         self._verification: dict[str, Any] = self._state.get("lastVerification") or {}
@@ -1450,7 +1455,7 @@ class SetupWizardBridge(QObject):
 
     @Property(bool, notify=changed)
     def needed(self) -> bool:
-        return not bool(self._prefs.values.get("setupCompleted"))
+        return (not self._paused_this_session) and (not bool(self._prefs.values.get("setupCompleted")))
 
     @Property(bool, notify=changed)
     def resumed(self) -> bool:
@@ -1475,6 +1480,54 @@ class SetupWizardBridge(QObject):
     @Property(bool, constant=True)
     def sourceCheckout(self) -> bool:
         return is_source_checkout()
+
+    @Property(str, constant=True)
+    def appVersion(self) -> str:
+        return str(APP_VERSION)
+
+    @Property(str, constant=True)
+    def licenseSummary(self) -> str:
+        lic_path = self._project_root / "LICENSE"
+        head = ""
+        if lic_path.is_file():
+            try:
+                head = "\n".join(lic_path.read_text(encoding="utf-8", errors="replace").splitlines()[:24]).strip()
+            except OSError:
+                head = ""
+        intro = (
+            "Yaver Linux — Özgür ve Açık Kaynak Yazılım\n"
+            "Lisans: GNU Genel Kamu Lisansı v3 veya sonrası (GPL-3.0-or-later)\n"
+            "Geliştirici: Enes Yücel\n\n"
+            "Bu program özgür yazılımdır: Özgür Yazılım Vakfı tarafından yayımlanan GNU Genel Kamu Lisansı "
+            "(3. sürüm veya isteğinize bağlı olarak sonraki herhangi bir sürüm) koşulları altında yeniden "
+            "dağıtabilir ve/veya değiştirebilirsiniz. Hiçbir garanti verilmez."
+        )
+        return (intro + "\n\n---\n\n" + head) if head else intro
+
+    @Property(str, constant=True)
+    def releaseNotesSummary(self) -> str:
+        cl_path = self._project_root / "CHANGELOG.md"
+        if cl_path.is_file():
+            try:
+                lines = cl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                out: list[str] = []
+                capturing = False
+                for line in lines:
+                    if line.startswith("## ["):
+                        if capturing:
+                            break
+                        if f"[{APP_VERSION}]" in line:
+                            capturing = True
+                    if capturing:
+                        if line.startswith("### Teknik ayrıntılar"):
+                            break
+                        out.append(line)
+                text = "\n".join(out).strip()
+                if text:
+                    return text
+            except OSError:
+                pass
+        return f"Yaver Linux v{APP_VERSION}\n\n• Kurulum sihirbazı, MK v1 masaüstü kontrolü, Muhafız ve KDE Plasma Wayland entegrasyonu."
 
     @Property(int, notify=changed)
     def currentStep(self) -> int:
@@ -1610,6 +1663,7 @@ class SetupWizardBridge(QObject):
     @Slot()
     def pauseForLater(self) -> None:
         """Close the wizard temporarily while preserving exact step and progress for resume."""
+        self._paused_this_session = True
         self._state["status"] = "in_progress"
         self._state["lastNotice"] = f"İlerleme kaydedildi (Adım {self.currentStep + 1}). Bir sonraki açılışta buradan devam edersiniz."
         self._safe_save_state()
@@ -1625,10 +1679,12 @@ class SetupWizardBridge(QObject):
         self._safe_save_state()
         self._prefs.set(setupCompleted=True)
         self._resumed = False
+        self._paused_this_session = False
         self.changed.emit()
 
     @Slot()
     def reopen(self) -> None:
+        self._paused_this_session = False
         self._state["status"] = "in_progress"
         self._safe_save_state()
         self._prefs.set(setupCompleted=False)
@@ -1638,6 +1694,13 @@ class SetupWizardBridge(QObject):
     def clearNotices(self) -> None:
         self._state["lastError"] = ""
         self._state["lastNotice"] = ""
+        self._safe_save_state()
+        self.changed.emit()
+
+    @Slot(str)
+    def setNotice(self, message: str) -> None:
+        txt = str(message or "").strip()[:400]
+        self._state["lastNotice"] = txt
         self._safe_save_state()
         self.changed.emit()
 
@@ -1688,7 +1751,17 @@ class SetupWizardBridge(QObject):
 
     @Property(str, notify=changed)
     def installProfile(self) -> str:
-        return str(self._state.get("installProfile") or "")
+        prof = str(self._state.get("installProfile") or "normal")
+        return prof if prof in ("normal", "minimal") else "normal"
+
+    @Slot(str)
+    def setInstallProfile(self, kind: str) -> None:
+        """Selects 'normal' or 'minimal' profile preference without starting installation yet."""
+        if self._install_busy or kind not in ("normal", "minimal"):
+            return
+        self._state["installProfile"] = kind
+        self._safe_save_state()
+        self.changed.emit()
 
     @Slot(str)
     def chooseProfile(self, kind: str) -> None:
@@ -2031,10 +2104,15 @@ class SetupWizardBridge(QObject):
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self._active_proc = proc
+            ticks = 0
             while proc.poll() is None:
                 if self._cancel_event.is_set():
                     proc.terminate()
                     break
+                ticks += 1
+                if ticks % 4 == 0:
+                    frac = min(0.88, 0.22 + ticks * 0.02)
+                    progress_cb(frac, f"[{extra}] paketleri indiriliyor ve kuruluyor…")
                 time.sleep(0.15)
             _, stderr = proc.communicate(timeout=15)
             self._active_proc = None

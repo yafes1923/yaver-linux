@@ -258,11 +258,35 @@ for w, h in ((1420, 940), (760, 700)):
             app.processEvents()
         counter = win.findChild(QObject, "wizardStepCounter").property("text")
         assert counter.startswith("Adım " + str(i + 1) + " / 9"), counter
-for name in ("wizardWelcomeTitle",
+for name in ("wizardWelcomeTitle", "wizardStartSetupBtn", "wizardWelcomeAdvancedBtn",
+             "wizardSidebarVersion", "wizardLicenseLink", "wizardReleaseNotesLink",
+             "wizardProfile_normal", "wizardProfile_minimal", "wizardAccountRequirementBanner",
+             "wizardAddressNameInput", "wizardSaveAddressNameBtn",
              "wizardAdvancedProviders", "wizardAdvancedKeys", "wizardConnectApiBtn",
              "wizardConnectionSummary", "wizardLaterInstallHint", "wizardVoiceLaterHint", "wizardScreenSharingSwitch",
              "wizardRequestPortalBtn", "wizardDaemonSwitch", "wizardFinalSummary", "wizardRunVerifyBtn"):
     assert win.findChild(QObject, name) is not None, name
+assert win.findChild(QObject, "wizardWelcomeTitle").property("text") == "Hoş Geldiniz"
+assert wiz.installProfile == "normal"
+# Address name (Hitap tercihi) saves cleanly via backend.setAddressName and supports blank
+addr_input = win.findChild(QObject, "wizardAddressNameInput")
+addr_input.setProperty("text", "Enes")
+win.findChild(QObject, "wizardSaveAddressNameBtn").clicked.emit()
+app.processEvents()
+assert ctrl.addressName == "Enes"
+addr_input.setProperty("text", "")
+win.findChild(QObject, "wizardSaveAddressNameBtn").clicked.emit()
+app.processEvents()
+assert ctrl.addressName == ""
+# Clicking Next from Step 3 without a verified AI account emits clear requirement guidance
+wiz.setStep(3)
+app.processEvents()
+win.findChild(QObject, "wizardNext").clicked.emit()
+app.processEvents()
+assert wiz.currentStep == 4
+assert "en az bir desteklenen yapay zekâ hesabı" in wiz.lastNotice.lower()
+wiz.setStep(8)
+app.processEvents()
 title = win.findChild(QObject, "wizardConnectionSummaryTitle").property("text")
 assert "doğrulandı" not in title, title
 final = win.findChild(QObject, "wizardFinalConnectionText").property("text")
@@ -277,6 +301,37 @@ print("WIZ21_OK")
         r = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, env=env, check=False)
         self.assertEqual(r.returncode, 0, f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr[-4000:]}")
         self.assertIn("WIZ21_OK", r.stdout)
+
+
+class WizardR5RedesignTests(unittest.TestCase):
+    def test_default_profile_is_normal_and_metadata_is_populated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdir = Path(td)
+            w = SetupWizardBridge(Preferences(pdir), fresh_profile=True, isolated_profile=True)
+            self.assertEqual(w.installProfile, "normal")
+            w.setInstallProfile("minimal")
+            self.assertEqual(w.installProfile, "minimal")
+            reloaded = SetupWizardBridge(Preferences(pdir), fresh_profile=False, isolated_profile=True)
+            self.assertEqual(reloaded.installProfile, "minimal")
+            self.assertTrue(w.appVersion)
+            self.assertIn("GPL", w.licenseSummary)
+            self.assertIn(w.appVersion, w.releaseNotesSummary)
+
+    def test_wizard_qml_has_zero_orbs_and_uses_official_wayland_portal_rules(self) -> None:
+        qml = QML.read_text(encoding="utf-8")
+        for forbidden in ("StatusOrb", "HolographicFaceView"):
+            self.assertNotIn(forbidden, qml)
+        self.assertIn("/dev/uinput atlatması kapalıdır", qml)
+        for expected in ("Masaüstü Kontrolü", "Güvenlik ve Koruma", "Sistem Sağlığı", "Önerilen Kurulum", "Minimal Kurulum", "Kurulumu Başlat", "Gelişmiş Ayarlar"):
+            self.assertIn(expected, qml)
+        from yaver_linux.actions import portal, screen_restore
+        from yaver_linux.agent import desktop_engine
+        self.assertNotIn("/dev/uinput", Path(portal.__file__).read_text(encoding="utf-8"))
+        self.assertNotIn("/dev/uinput", Path(sw.__file__).read_text(encoding="utf-8"))
+        self.assertIn("RemoteDesktop", portal.QtPortalTransport.REMOTE)
+        self.assertIn("ScreenCast", portal.QtPortalTransport.SCREEN)
+        self.assertEqual(screen_restore.source_options(4)["persist_mode"], 2)
+        self.assertIn("X-KDE-Wayland-Interfaces=org_kde_kwin_fake_input", desktop_engine.render_desktop_permission_entry(Path("/usr/bin/true")))
 
 
 if __name__ == "__main__":
