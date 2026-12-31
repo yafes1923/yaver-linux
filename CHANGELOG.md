@@ -4,12 +4,24 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 ## [Yayınlanmadı]
 
-- **Arayüz:** Işık tasarımı, yazılı karşılama ana sayfası, bölünmüş Ayarlar ve Sağlık sayfaları, Ctrl+K komut paleti, klavye ve erişilebilirlik iyileştirmeleri.
-- **Kalıcı yasaklar:** "Bunu bir daha yapma" dediğin iş yeni sohbette de, paket kurarken de, uygulama açarken de geçerlidir. Ayarlar'da listelenir.
-- **Gizlilik ve geri alma:** Kayıt saklama süreleri, "hepsini sil", işlem günlüğü ve değiştirilen dosyaları güvenle geri alma.
-- **Görev devamlılığı:** Yarıda kalan görevin biten, kalan ve belirsiz adımları ayrı tutulur; belirsiz adım kendiliğinden tekrarlanmaz.
-- **Ses:** Az bellekli bilgisayarda küçük sese geçiş, boşta duran ses işçilerini bırakma.
-- **Güvenlik:** Pano, yönetici yardımcısı, Muhafız, MCP/ACP ve özet denetimli kurulum sertleştirildi.
+## [0.4.0] - 2026-12-31
+
+### Yenilikler
+- **Kurulum sihirbazı (M8):** Koyu lacivert/antrasit KDE Plasma estetiğinde sadeleştirilmiş tasarım. Küre ve animasyonlu orb olmadan karşılama ekranı, varsayılan Önerilen kurulum, Minimal kurulum ve ayrı Gelişmiş ayarlar; en az bir desteklenen yapay zekâ hesabı bağlantısı adımı ve isteğe bağlı hitap tercihi.
+- **Rust çekirdek geçişi (M2):** `yaver_core` yerel hızlandırma katmanı (`src/yaver_linux/_native/x86_64/libyaver_core.so`) genişletildi ve ekran parça eşleştirme (`image_match.py`) Rust'a taşındı (`YAVER_DISABLE_RUST=1` ile Python geri dönüşü korunur).
+- **Genel performans (M4):** Ekran algılama/OCR hızlandırmaları ve tembel modül yükleme iyileştirmeleri; ölçüm aracı (`tools/olc_performans.py`) eklendi.
+- **İnternet arama sistemi (M6):** Arama hızlandırma, bekleme/tekilleştirme (cooldown/singleflight), sağlayıcı hatasında otomatik yedek geçişi, kota ve güvenli anahtar yönetimi; API anahtarsız ücretsiz arama seçeneği korundu.
+- **Birleşik 15 günlük geliştirmeler (M1):** Bölünmüş Ayarlar ve Sağlık sayfaları, Ctrl+K komut paleti, yazılı karşılama ana sayfası, az bellekli ses iyileştirmeleri, `dbus_wait.py`, parola karartma (`secret_areas.py`), pano güvenliği, görev hafızası ve adım günlüğü.
+
+### Güvenlik ve Düzeltmeler
+- **Güvenlik ve görev yönetimi (M7):** Muhafız, kalıcı yasaklar, görev sürekliliği, geri alma, doğrudan ham `(x, y)` tıklama kapısı ve `strategy_monitor.py` `missing_note` düzeltmesi doğrulandı.
+- **Sistem temizliği (M3):** Kullanılmayan eski değerlendirme betikleri ve kalıntılar temizlendi; eski V1/V2 motorları ana ürüne alınmadı.
+- **Birleştirme düzeltmeleri (M1):** Dağıtım/güncelleme güvenliği, ön-sürüm sıralaması, uygulama menüsü kısayol davranışı ve birleştirme regresyonları giderildi.
+
+### Bilinen sınırlar
+- MK v1 için hazırlanan R4 iyileştirmeleri doğrulama ve canlı masaüstü kabul testleri tamamlanmadığı için bu sürümde ayrı `r4-dogrulama-20261231` dalında tutulmaktadır (`0.4.0` içinde `0.3.0` tabanlı MK v1 ikilisi korunur).
+- Canlı KDE Plasma Wayland masaüstü kabul testleri, ana CachyOS/AMD bilgisayardaki gerçek mikrofon/hoparlör ses testleri ve API anahtarlı canlı Tavily/Serper doğrulaması henüz yapılmamıştır.
+- 0.3.0 kurulumundan 0.4.0'a ilk uygulama içi güncellemede hazır Rust/MK v1 ikilileri (`src/yaver_linux/_native/` ve `tools/mk1/ikili/`) taşınır; `rust/` kaynak ağacı 0.3.0 güncelleyicisinin yönetim listesinde yer almadığı için bir sonraki güncellemede eklenir (çalışma zamanını etkilemez).
 
 ## [0.3.0] - 2026-12-30
 
