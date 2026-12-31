@@ -157,6 +157,31 @@ def _load() -> ctypes.CDLL | None:
         lib.yaver_screen_rgb_different.argtypes = [c_void_p, c_size_t, c_void_p, c_size_t]
         lib.yaver_screen_rgb_different.restype = c_int
 
+        lib.yaver_screen_find_patch.argtypes = [
+            c_void_p, c_size_t, c_size_t, c_size_t,
+            c_void_p, c_size_t, c_size_t, c_size_t,
+            c_void_p, c_void_p, c_void_p,
+        ]
+        lib.yaver_screen_find_patch.restype = c_int
+
+        lib.yaver_screen_area_new.argtypes = [c_void_p, c_size_t, c_size_t, c_size_t]
+        lib.yaver_screen_area_new.restype = c_void_p
+
+        lib.yaver_screen_area_best.argtypes = [
+            c_void_p, c_void_p, c_size_t, c_size_t, c_size_t,
+            c_void_p, c_void_p, c_void_p,
+        ]
+        lib.yaver_screen_area_best.restype = c_int
+
+        lib.yaver_screen_area_free.argtypes = [c_void_p]
+        lib.yaver_screen_area_free.restype = None
+
+        lib.yaver_screen_area_best_batch.argtypes = [
+            c_void_p, c_size_t, c_void_p, c_void_p, c_void_p, c_void_p,
+            c_void_p, c_void_p, c_void_p,
+        ]
+        lib.yaver_screen_area_best_batch.restype = c_int
+
         # Text guard
         lib.yaver_text_detect_injection.argtypes = [c_char_p, c_size_t]
         lib.yaver_text_detect_injection.restype = c_int
@@ -221,6 +246,19 @@ def _contig_u8_ptr(arr: Any) -> tuple[tuple[int, int, int, int], Any] | None:
         arr = np.ascontiguousarray(arr, dtype=np.uint8)
     # Keep `arr` alive via caller if needed; returning `arr` as well avoids GC before C call.
     return ((int(arr.ctypes.data), int(arr.nbytes), h, w), arr)
+
+
+def _contig_f32_ptr(arr: Any) -> tuple[tuple[int, int, int, int], Any] | None:
+    """Return `((ptr_arg, elem_len, height, width), keepalive_arr)` for a 2D float32 NumPy array."""
+    if not hasattr(arr, "shape") or len(arr.shape) != 2:
+        return None
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if h <= 0 or w <= 0:
+        return ((0, 0, h, w), arr)
+    if not arr.flags["C_CONTIGUOUS"] or str(arr.dtype) != "float32":
+        import numpy as np
+        arr = np.ascontiguousarray(arr, dtype=np.float32)
+    return ((int(arr.ctypes.data), int(arr.size), h, w), arr)
 
 
 # ---- Typo wrappers ----
@@ -643,6 +681,148 @@ def screen_rgb_different(left: bytes, right: bytes) -> bool | None:
     lb = left if isinstance(left, bytes) else bytes(left)
     rb = right if isinstance(right, bytes) else bytes(right)
     return bool(lib.yaver_screen_rgb_different(lb, len(lb), rb, len(rb)))
+
+
+def screen_find_patch(hay: Any, part: Any) -> tuple[float, int, int] | None:
+    """Zero-mean normalized cross-correlation patch match; returns `(score, x, y)` or `None` for fallback."""
+    lib = _load()
+    if lib is None:
+        return None
+    c_hay = _contig_f32_ptr(hay)
+    c_part = _contig_f32_ptr(part)
+    if c_hay is None or c_part is None:
+        return None
+    (hay_ptr, hay_len, hh, hw), _keep_hay = c_hay
+    (part_ptr, part_len, ph, pw), _keep_part = c_part
+    if hh <= 0 or hw <= 0 or ph <= 0 or pw <= 0:
+        return (0.0, 0, 0)
+    out_score = ctypes.c_double(0.0)
+    out_x = ctypes.c_int(0)
+    out_y = ctypes.c_int(0)
+    ok = int(
+        lib.yaver_screen_find_patch(
+            hay_ptr,
+            hay_len,
+            hw,
+            hh,
+            part_ptr,
+            part_len,
+            pw,
+            ph,
+            ctypes.byref(out_score),
+            ctypes.byref(out_x),
+            ctypes.byref(out_y),
+        )
+    )
+    if ok != 1:
+        return None
+    return (float(out_score.value), int(out_x.value), int(out_y.value))
+
+
+def screen_area_new(hay: Any) -> tuple[Any, int] | None:
+    """Create a reusable Rust `PatchArea` handle `(free_fn, ptr)` for repeated `best()` queries."""
+    lib = _load()
+    if lib is None:
+        return None
+    c_hay = _contig_f32_ptr(hay)
+    if c_hay is None:
+        return None
+    (hay_ptr, hay_len, hh, hw), _keep_hay = c_hay
+    if hh <= 0 or hw <= 0:
+        return None
+    ctx = lib.yaver_screen_area_new(hay_ptr, hay_len, hw, hh)
+    if not ctx:
+        return None
+    return (lib.yaver_screen_area_free, int(ctx))
+
+
+def screen_area_best(handle: tuple[Any, int] | None, part: Any) -> tuple[float, int, int] | None:
+    lib = _load()
+    if lib is None or not handle or not handle[1]:
+        return None
+    c_part = _contig_f32_ptr(part)
+    if c_part is None:
+        return None
+    (part_ptr, part_len, ph, pw), _keep_part = c_part
+    if ph <= 0 or pw <= 0:
+        return (0.0, 0, 0)
+    out_score = ctypes.c_double(0.0)
+    out_x = ctypes.c_int(0)
+    out_y = ctypes.c_int(0)
+    ok = int(
+        lib.yaver_screen_area_best(
+            int(handle[1]),
+            part_ptr,
+            part_len,
+            pw,
+            ph,
+            ctypes.byref(out_score),
+            ctypes.byref(out_x),
+            ctypes.byref(out_y),
+        )
+    )
+    if ok != 1:
+        return None
+    return (float(out_score.value), int(out_x.value), int(out_y.value))
+
+
+def screen_area_free(handle: tuple[Any, int] | None) -> None:
+    if not handle:
+        return
+    free_fn, ctx = handle
+    if free_fn is not None and ctx:
+        try:
+            free_fn(int(ctx))
+        except Exception:
+            pass
+
+
+def screen_area_best_batch(
+    handle: tuple[Any, int] | None,
+    parts: Sequence[Any],
+) -> list[tuple[float, int, int]] | None:
+    lib = _load()
+    if lib is None or not handle or not handle[1]:
+        return None
+    n = len(parts)
+    if n == 0:
+        return []
+    keep: list[Any] = []
+    ptrs = (ctypes.c_void_p * n)()
+    lens = (ctypes.c_size_t * n)()
+    ws = (ctypes.c_size_t * n)()
+    hs = (ctypes.c_size_t * n)()
+    for i, part in enumerate(parts):
+        c_part = _contig_f32_ptr(part)
+        if c_part is None:
+            return None
+        (ptr, length, ph, pw), arr_keep = c_part
+        if ph <= 0 or pw <= 0:
+            return None
+        keep.append(arr_keep)
+        ptrs[i] = ptr
+        lens[i] = length
+        ws[i] = pw
+        hs[i] = ph
+    out_scores = (ctypes.c_double * n)()
+    out_xs = (ctypes.c_int * n)()
+    out_ys = (ctypes.c_int * n)()
+    ok = int(
+        lib.yaver_screen_area_best_batch(
+            int(handle[1]),
+            n,
+            ptrs,
+            lens,
+            ws,
+            hs,
+            out_scores,
+            out_xs,
+            out_ys,
+        )
+    )
+    if ok != 1:
+        return None
+    return [(float(out_scores[i]), int(out_xs[i]), int(out_ys[i])) for i in range(n)]
 
 
 # ---- Text guard wrappers ----

@@ -387,6 +387,183 @@ pub extern "C" fn yaver_screen_rgb_different(
     }
 }
 
+#[inline]
+fn f32_slice_from_raw<'a>(ptr: *const f32, len: usize) -> Option<&'a [f32]> {
+    if ptr.is_null() || len == 0 || !ptr.is_aligned() {
+        return None;
+    }
+    Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+#[inline]
+unsafe fn write_patch_out(
+    out_score: *mut f64,
+    out_x: *mut i32,
+    out_y: *mut i32,
+    score: f64,
+    x: i32,
+    y: i32,
+) {
+    if !out_score.is_null() {
+        unsafe { *out_score = score; }
+    }
+    if !out_x.is_null() {
+        unsafe { *out_x = x; }
+    }
+    if !out_y.is_null() {
+        unsafe { *out_y = y; }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_screen_find_patch(
+    hay_ptr: *const f32,
+    hay_len: usize,
+    hay_w: usize,
+    hay_h: usize,
+    part_ptr: *const f32,
+    part_len: usize,
+    part_w: usize,
+    part_h: usize,
+    out_score: *mut f64,
+    out_x: *mut i32,
+    out_y: *mut i32,
+) -> i32 {
+    let Some(hay) = f32_slice_from_raw(hay_ptr, hay_len) else {
+        unsafe { write_patch_out(out_score, out_x, out_y, 0.0, 0, 0); }
+        return 0;
+    };
+    let Some(part) = f32_slice_from_raw(part_ptr, part_len) else {
+        unsafe { write_patch_out(out_score, out_x, out_y, 0.0, 0, 0); }
+        return 0;
+    };
+    match screen_ops::find_patch(hay, hay_w, hay_h, part, part_w, part_h) {
+        Some((score, x, y)) => {
+            unsafe { write_patch_out(out_score, out_x, out_y, score, x, y); }
+            1
+        }
+        None => {
+            unsafe { write_patch_out(out_score, out_x, out_y, 0.0, 0, 0); }
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_screen_area_new(
+    hay_ptr: *const f32,
+    hay_len: usize,
+    hay_w: usize,
+    hay_h: usize,
+) -> *mut std::ffi::c_void {
+    let Some(hay) = f32_slice_from_raw(hay_ptr, hay_len) else {
+        return std::ptr::null_mut();
+    };
+    match screen_ops::PatchArea::new(hay, hay_w, hay_h) {
+        Some(area) => Box::into_raw(Box::new(area)) as *mut std::ffi::c_void,
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_screen_area_best(
+    ctx: *mut std::ffi::c_void,
+    part_ptr: *const f32,
+    part_len: usize,
+    part_w: usize,
+    part_h: usize,
+    out_score: *mut f64,
+    out_x: *mut i32,
+    out_y: *mut i32,
+) -> i32 {
+    if ctx.is_null() {
+        unsafe { write_patch_out(out_score, out_x, out_y, 0.0, 0, 0); }
+        return 0;
+    }
+    let Some(part) = f32_slice_from_raw(part_ptr, part_len) else {
+        unsafe { write_patch_out(out_score, out_x, out_y, 0.0, 0, 0); }
+        return 0;
+    };
+    let area = unsafe { &*(ctx as *const screen_ops::PatchArea) };
+    match area.best(part, part_w, part_h) {
+        Some((score, x, y)) => {
+            unsafe { write_patch_out(out_score, out_x, out_y, score, x, y); }
+            1
+        }
+        None => {
+            unsafe { write_patch_out(out_score, out_x, out_y, 0.0, 0, 0); }
+            0
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_screen_area_free(ctx: *mut std::ffi::c_void) {
+    if !ctx.is_null() {
+        unsafe {
+            let _ = Box::from_raw(ctx as *mut screen_ops::PatchArea);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_screen_area_best_batch(
+    ctx: *mut std::ffi::c_void,
+    count: usize,
+    part_ptrs: *const *const f32,
+    part_lens: *const usize,
+    part_ws: *const usize,
+    part_hs: *const usize,
+    out_scores: *mut f64,
+    out_xs: *mut i32,
+    out_ys: *mut i32,
+) -> i32 {
+    if ctx.is_null()
+        || part_ptrs.is_null()
+        || part_lens.is_null()
+        || part_ws.is_null()
+        || part_hs.is_null()
+        || out_scores.is_null()
+        || out_xs.is_null()
+        || out_ys.is_null()
+    {
+        return 0;
+    }
+    if count == 0 {
+        return 1;
+    }
+    let ptrs = unsafe { slice::from_raw_parts(part_ptrs, count) };
+    let lens = unsafe { slice::from_raw_parts(part_lens, count) };
+    let ws = unsafe { slice::from_raw_parts(part_ws, count) };
+    let hs = unsafe { slice::from_raw_parts(part_hs, count) };
+
+    let mut parts: Vec<(&[f32], usize, usize)> = Vec::with_capacity(count);
+    for i in 0..count {
+        let Some(s) = f32_slice_from_raw(ptrs[i], lens[i]) else {
+            return 0;
+        };
+        parts.push((s, ws[i], hs[i]));
+    }
+
+    let area = unsafe { &*(ctx as *const screen_ops::PatchArea) };
+    let res = area.best_batch(&parts);
+    if res.len() != count {
+        return 0;
+    }
+    let scores = unsafe { slice::from_raw_parts_mut(out_scores, count) };
+    let xs = unsafe { slice::from_raw_parts_mut(out_xs, count) };
+    let ys = unsafe { slice::from_raw_parts_mut(out_ys, count) };
+    for (i, item) in res.into_iter().enumerate() {
+        let Some((sc, x, y)) = item else {
+            return 0;
+        };
+        scores[i] = sc;
+        xs[i] = x;
+        ys[i] = y;
+    }
+    1
+}
+
 // ---- Text guard exports ----
 
 #[unsafe(no_mangle)]
