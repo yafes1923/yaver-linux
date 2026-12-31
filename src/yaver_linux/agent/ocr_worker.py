@@ -20,16 +20,20 @@ import time
 
 
 def _threads() -> int:
-    """Four read a screen about a third faster than two, with the same text (2026-12-20); cap to 2 during gameplay."""
+    """Use 2 threads on 2-core hosts (almost 2x faster than 1, same accuracy) and up to 4 on larger CPUs; cap during gameplay."""
     import os
     allowed = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 2)
     cap = 4
+    gaming = False
     try:
         from ..workload_state import is_gaming_active
         if is_gaming_active():
             cap = 2
+            gaming = True
     except Exception:
         pass
+    if allowed <= 2:
+        return 1 if gaming else max(1, allowed)
     return max(1, min(cap, allowed // 2))
 
 
@@ -41,13 +45,170 @@ def _configure_bounded_cpu_env() -> None:
     os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
 
 
-def _detection_side(png_bytes: bytes) -> int:
+def _image_dims(png_or_size: bytes | tuple[int, int]) -> tuple[int, int]:
+    if isinstance(png_or_size, tuple):
+        return int(png_or_size[0]), int(png_or_size[1])
+    if len(png_or_size) < 24 or not png_or_size.startswith(b"\x89PNG\r\n\x1a\n"):
+        return 736, 736
+    w, h = (int.from_bytes(png_or_size[i:i + 4], "big") for i in (16, 20))
+    return w, h
+
+
+def _detection_side(png_bytes: bytes | tuple[int, int]) -> int:
     """Shortest side the text detector works on. Its default, 736, blew a 260x48 button crop up to 3986x736: 430 ms
     instead of 12, and white words on a red button were missed. Twice the real size reads interface text better."""
-    if len(png_bytes) < 24 or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return 736
-    width, height = (int.from_bytes(png_bytes[i:i + 4], "big") for i in (16, 20))
+    width, height = _image_dims(png_bytes)
     return max(64, min(736, 2 * min(width, height)))
+
+
+def _aim_detector(detector, png_bytes: bytes | tuple[int, int]) -> None:
+    """Large screens are searched at 0.55x max side (clamped to 736..1440 px) while text recognition still reads full-resolution crops.
+    Keep `min`-side scaling on thin strips (`min < 160`) so partial horizontal dirty bands never shrink text below readable height."""
+    width, height = _image_dims(png_bytes)
+    if max(width, height) > 736 and min(width, height) >= 160:
+        detector.limit_type, detector.limit_side_len = "max", max(736, min(1440, round(max(width, height) * 0.55)))
+    else:
+        detector.limit_type, detector.limit_side_len = "min", _detection_side((width, height))
+
+
+def _box_bounds(box) -> tuple[float, float, float, float] | None:
+    if not box:
+        return None
+    xs = [float(p[0]) for p in box]
+    ys = [float(p[1]) for p in box]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _box_intersects(box, rect: tuple[int, int, int, int]) -> bool:
+    b = _box_bounds(box)
+    if b is None:
+        return True
+    x0, y0, x1, y1 = rect
+    return not (b[2] <= x0 or b[0] >= x1 or b[3] <= y0 or b[1] >= y1)
+
+
+def _merge_rects(rects: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    cur = list(rects)
+    while True:
+        merged: list[tuple[int, int, int, int]] = []
+        changed = False
+        for r in sorted(cur, key=lambda t: (t[1], t[0])):
+            x0, y0, x1, y1 = r
+            placed = False
+            for i, (ax0, ay0, ax1, ay1) in enumerate(merged):
+                if not (x1 < ax0 or x0 > ax1 or y1 < ay0 or y0 > ay1):
+                    merged[i] = (min(ax0, x0), min(ay0, y0), max(ax1, x1), max(ay1, y1))
+                    placed = True
+                    changed = True
+                    break
+            if not placed:
+                merged.append(r)
+        cur = merged
+        if not changed:
+            return cur
+
+
+def _dirty_rects(prev_img, cur_img, prev_items: list[dict], *, max_area_ratio: float = 0.35) -> list[tuple[int, int, int, int]] | None:
+    """Changed rectangles between two same-size frames, expanded to avoid slicing text lines; None means run full-frame OCR."""
+    import cv2
+    import numpy as np
+
+    if prev_img is None or cur_img is None or prev_img.shape != cur_img.shape:
+        return None
+    h, w = cur_img.shape[:2]
+    if h < 240 or w < 400:
+        return None
+    diff = cv2.absdiff(prev_img, cur_img)
+    mask = (np.max(diff, axis=2) > 4).astype(np.uint8) * 255 if diff.ndim == 3 else (diff > 4).astype(np.uint8) * 255
+    if not np.any(mask):
+        return []
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (32, 10))
+    dil = cv2.dilate(mask, kernel)
+    num_labels, _, stats, _ = cv2.connectedComponentsWithStats(dil)
+    pad_x, pad_y = 14, 6
+    raw_rects: list[tuple[int, int, int, int]] = []
+    for i in range(1, num_labels):
+        x, y, rw, rh, _area = (int(v) for v in stats[i])
+        if rw < 4 or rh < 4:
+            continue
+        x0, y0 = max(0, x - pad_x), max(0, y - pad_y)
+        x1, y1 = min(w, x + rw + pad_x), min(h, y + rh + pad_y)
+        if not prev_items and (y1 - y0) <= 160:
+            x0, x1 = 0, w
+        raw_rects.append((x0, y0, x1, y1))
+    if not raw_rects:
+        return []
+    if len(raw_rects) > 6:
+        return None
+    for x0, y0, x1, y1 in raw_rects:
+        if (x1 - x0) >= int(w * 0.50) and (y1 - y0) >= 200:
+            return None
+
+    item_boxes = [b for item in prev_items if (b := _box_bounds(item.get("box"))) is not None]
+    item_pad_x, item_pad_y = 8, 4
+    rects = _merge_rects(raw_rects)
+    for _ in range(8):
+        expanded: list[tuple[int, int, int, int]] = []
+        grew = False
+        for x0, y0, x1, y1 in rects:
+            nx0, ny0, nx1, ny1 = x0, y0, x1, y1
+            for b0, b1, b2, b3 in item_boxes:
+                if not (b2 <= nx0 or b0 >= nx1 or b3 <= ny0 or b1 >= ny1):
+                    cx0 = min(nx0, max(0, int(b0) - item_pad_x))
+                    cy0 = min(ny0, max(0, int(b1) - item_pad_y))
+                    cx1 = max(nx1, min(w, int(b2) + item_pad_x))
+                    cy1 = max(ny1, min(h, int(b3) + item_pad_y))
+                    if (cx0, cy0, cx1, cy1) != (nx0, ny0, nx1, ny1):
+                        nx0, ny0, nx1, ny1 = cx0, cy0, cx1, cy1
+                        grew = True
+            expanded.append((nx0, ny0, nx1, ny1))
+        merged = _merge_rects(expanded)
+        if not grew and merged == rects:
+            break
+        rects = merged
+
+    if not rects or len(rects) > 3:
+        return None if rects else []
+    for x0, y0, x1, y1 in rects:
+        if (x1 - x0) >= int(w * 0.50) and (y1 - y0) >= 200:
+            return None
+    dirty_area = sum((x1 - x0) * (y1 - y0) for x0, y0, x1, y1 in rects)
+    if dirty_area > int(w * h * max_area_ratio):
+        return None
+    return rects
+
+
+def _extract_items(res, offset_x: int = 0, offset_y: int = 0) -> list[dict]:
+    lines = list(getattr(res, "txts", None) or [])
+    scores = list(getattr(res, "scores", None) or [])
+    raw_boxes = getattr(res, "boxes", None)
+    items: list[dict] = []
+    for idx, txt in enumerate(lines):
+        if not txt:
+            continue
+        entry: dict = {"text": str(txt)}
+        if idx < len(scores):
+            try:
+                entry["score"] = round(float(scores[idx]), 4)
+            except Exception:
+                pass
+        if raw_boxes is not None and idx < len(raw_boxes):
+            try:
+                pts = raw_boxes[idx]
+                entry["box"] = [[round(float(p[0]) + offset_x, 1), round(float(p[1]) + offset_y, 1)] for p in pts]
+            except Exception:
+                pass
+        items.append(entry)
+    return items
+
+
+def _sort_items(items: list[dict]) -> list[dict]:
+    def key(item: dict) -> tuple[int, float]:
+        b = _box_bounds(item.get("box"))
+        if b is None:
+            return (10**9, 0.0)
+        return (int(round(b[1] / 12.0)), b[0])
+    return sorted(items, key=key)
 
 
 class LineMemory:
@@ -121,6 +282,9 @@ def _load(threads: int):
         if callable(getattr(engine, load, None)):
             getattr(engine, load)()
     if getattr(engine, "text_rec", None) is not None:
+        if list(getattr(engine.text_rec, "rec_image_shape", ())) == [3, 48, 320]:
+            # Short crops are padded to this width; 128 halves short-label latency while longer lines keep their own width.
+            engine.text_rec.rec_image_shape = [3, 48, 128]
         engine.text_rec = LineMemory(engine.text_rec)
     return engine
 
@@ -147,6 +311,7 @@ def main() -> int:
     engine_threads = 0
     cache: OrderedDict[str, tuple[str, list[dict]]] = OrderedDict()
     cache_limit = 32
+    last_frame: tuple | None = None
 
     for raw_line in sys.stdin:
         line = raw_line.strip()
@@ -159,6 +324,7 @@ def main() -> int:
             op = str(req.get("op") or "")
             if op == "close":
                 cache.clear()
+                last_frame = None
                 engine = None
                 print(json.dumps({"id": req_id, "ok": True}, ensure_ascii=False), flush=True)
                 break
@@ -173,7 +339,11 @@ def main() -> int:
                 continue
             b64 = str(req.get("png_b64") or "")
             png_bytes = base64.b64decode(b64, validate=True)
-            digest = hashlib.sha256(png_bytes).hexdigest()
+            region = req.get("region")
+            region_key = tuple(int(v) for v in region) if isinstance(region, list) and len(region) == 4 else None
+            regions = req.get("regions")
+            regions_key = tuple(tuple(int(v) for v in r) for r in regions[:12] if isinstance(r, (list, tuple)) and len(r) == 4) if isinstance(regions, list) and regions else None
+            digest = hashlib.sha256(png_bytes).hexdigest() + (f":{region_key}" if region_key else (f":{regions_key}" if regions_key else ""))
             cached = cache.get(digest)
             if cached is not None:
                 cache.move_to_end(digest)
@@ -184,6 +354,7 @@ def main() -> int:
                             "id": req_id,
                             "ok": True,
                             "backend": "rapidocr_isolated",
+                            "mode": "cache",
                             "text": raw_text,
                             "items": items,
                             "duration_ms": 0,
@@ -199,72 +370,76 @@ def main() -> int:
             if engine is None or (engine_threads and target_threads < engine_threads):
                 engine, engine_threads = _load(target_threads), target_threads
             detector = getattr(engine, "text_det", None)
-            regions = req.get("regions")
-            items = []
-            lines = []
-            if isinstance(regions, list) and regions:
+            items: list[dict] = []
+            mode = "full"
+            if regions_key:
                 import io
                 from PIL import Image
                 import numpy as np
                 with Image.open(io.BytesIO(png_bytes)) as src_im:
                     rgb = src_im.convert("RGB")
                     iw, ih = rgb.size
-                    for reg in regions[:12]:
-                        if not isinstance(reg, (list, tuple)) or len(reg) != 4:
-                            continue
-                        x0, y0, x1, y1 = (int(v) for v in reg)
+                    for x0, y0, x1, y1 in regions_key:
                         x0, y0 = max(0, x0), max(0, y0)
                         x1, y1 = min(iw, x1), min(ih, y1)
                         if x1 - x0 < 8 or y1 - y0 < 8:
                             continue
                         crop_arr = np.asarray(rgb.crop((x0, y0, x1, y1)))
                         if hasattr(detector, "limit_side_len"):
-                            detector.limit_side_len = max(64, min(736, 2 * min(x1 - x0, y1 - y0)))
+                            _aim_detector(detector, (x1 - x0, y1 - y0))
                         res = engine(crop_arr)
-                        r_lines = list(getattr(res, "txts", None) or [])
-                        r_scores = list(getattr(res, "scores", None) or [])
-                        r_boxes = getattr(res, "boxes", None)
-                        for idx, txt in enumerate(r_lines):
-                            if not txt:
-                                continue
-                            lines.append(str(txt))
-                            entry = {"text": str(txt)}
-                            if idx < len(r_scores):
-                                try:
-                                    entry["score"] = round(float(r_scores[idx]), 4)
-                                except Exception:
-                                    pass
-                            if r_boxes is not None and idx < len(r_boxes):
-                                try:
-                                    pts = r_boxes[idx]
-                                    entry["box"] = [[round(float(p[0]) + x0, 1), round(float(p[1]) + y0, 1)] for p in pts]
-                                except Exception:
-                                    pass
-                            items.append(entry)
+                        items.extend(_extract_items(res, offset_x=x0, offset_y=y0))
+                mode = "region"
             else:
-                if hasattr(detector, "limit_side_len"):
-                    detector.limit_side_len = _detection_side(png_bytes)
-                res = engine(png_bytes)
-                lines = list(getattr(res, "txts", None) or [])
-                scores = list(getattr(res, "scores", None) or [])
-                raw_boxes = getattr(res, "boxes", None)
-                for idx, txt in enumerate(lines):
-                    if not txt:
-                        continue
-                    entry = {"text": str(txt)}
-                    if idx < len(scores):
-                        try:
-                            entry["score"] = round(float(scores[idx]), 4)
-                        except Exception:
-                            pass
-                    if raw_boxes is not None and idx < len(raw_boxes):
-                        try:
-                            pts = raw_boxes[idx]
-                            entry["box"] = [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in pts]
-                        except Exception:
-                            pass
-                    items.append(entry)
-            raw_text = "\n".join(str(x) for x in lines if x)
+                try:
+                    import cv2
+                    import numpy as np
+                    cur_img = cv2.imdecode(np.frombuffer(png_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                except Exception:
+                    cur_img = None
+                if cur_img is not None and region_key is not None:
+                    h, w = cur_img.shape[:2]
+                    rx, ry, rw, rh = region_key
+                    x0, y0 = max(0, min(w - 1, rx)), max(0, min(h - 1, ry))
+                    x1, y1 = max(x0 + 1, min(w, rx + max(1, rw))), max(y0 + 1, min(h, ry + max(1, rh)))
+                    crop = cur_img[y0:y1, x0:x1]
+                    if hasattr(detector, "limit_side_len"):
+                        _aim_detector(detector, (crop.shape[1], crop.shape[0]))
+                    res = engine(crop)
+                    items = _extract_items(res, offset_x=x0, offset_y=y0)
+                    mode = "region"
+                elif cur_img is not None and last_frame is not None and last_frame[0].shape == cur_img.shape:
+                    prev_img, prev_items = last_frame
+                    dirty = _dirty_rects(prev_img, cur_img, prev_items)
+                    if dirty is not None:
+                        mode = "diff"
+                        if not dirty:
+                            items = list(prev_items)
+                        else:
+                            kept = [it for it in prev_items if not any(_box_intersects(it.get("box"), r) for r in dirty)]
+                            fresh: list[dict] = []
+                            for x0, y0, x1, y1 in dirty:
+                                crop = cur_img[y0:y1, x0:x1]
+                                if hasattr(detector, "limit_side_len"):
+                                    _aim_detector(detector, (crop.shape[1], crop.shape[0]))
+                                res = engine(crop)
+                                fresh.extend(_extract_items(res, offset_x=x0, offset_y=y0))
+                            items = _sort_items(kept + fresh)
+                        last_frame = (cur_img, items)
+                    else:
+                        if hasattr(detector, "limit_side_len"):
+                            _aim_detector(detector, (cur_img.shape[1], cur_img.shape[0]))
+                        res = engine(cur_img)
+                        items = _extract_items(res)
+                        last_frame = (cur_img, items)
+                else:
+                    if hasattr(detector, "limit_side_len"):
+                        _aim_detector(detector, (cur_img.shape[1], cur_img.shape[0]) if cur_img is not None else png_bytes)
+                    res = engine(cur_img if cur_img is not None else png_bytes)
+                    items = _extract_items(res)
+                    if cur_img is not None:
+                        last_frame = (cur_img, items)
+            raw_text = "\n".join(str(it["text"]) for it in items if it.get("text"))
             cache[digest] = (raw_text, items)
             if len(cache) > cache_limit:
                 cache.popitem(last=False)
@@ -275,6 +450,7 @@ def main() -> int:
                         "id": req_id,
                         "ok": True,
                         "backend": "rapidocr_isolated",
+                        "mode": mode,
                         "text": raw_text,
                         "items": items,
                         "duration_ms": elapsed_ms,
@@ -283,7 +459,7 @@ def main() -> int:
                 ),
                 flush=True,
             )
-            res = raw_boxes = None
+            res = None
             _give_back()
         except Exception as exc:
             print(json.dumps({"id": req_id, "ok": False, "error": str(exc)[:240]}, ensure_ascii=False), flush=True)

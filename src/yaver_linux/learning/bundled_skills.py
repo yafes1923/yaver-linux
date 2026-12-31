@@ -20,6 +20,7 @@ Guarantees:
 from __future__ import annotations
 
 import re
+import threading
 
 import hashlib
 import json
@@ -438,6 +439,9 @@ def _distinct_stems(tokens: set[str]) -> set[str]:
 
 
 _CATALOG_CACHE: dict[tuple[str, str], tuple[int, str, dict[str, str], list[dict[str, Any]], dict[str, dict[str, Any]]]] = {}
+_REFUSED: dict[str, frozenset[int]] = {}  # catalogue SHA-256 -> refused entry indices
+_FROM_CATALOGUE = frozenset({"schema_version", "catalog_version", "catalog_sha256", "categories", "_raw_skills", "_by_slug"})
+_LOADING = threading.RLock()
 
 
 class BundledSkillLibrary:
@@ -454,38 +458,54 @@ class BundledSkillLibrary:
         self.env_profile = env_profile or detect_environment_profile()
         self._custom_guard = guard is not None
         self._guard = guard or LearningSecurityGuard()
-        self.schema_version = 1
-        self.catalog_version = "6.8.0"
-        self.catalog_sha256 = ""
-        self.categories: dict[str, str] = {}
-        self._raw_skills: list[dict[str, Any]] = []
-        self._by_slug: dict[str, dict[str, Any]] = {}
-        self._load_catalog()
 
-    def _load_catalog(self) -> None:
+    def __getattr__(self, name: str) -> Any:
+        """Read and security-check the catalog lazily when first accessed, not at startup."""
+        if name not in _FROM_CATALOGUE:
+            raise AttributeError(name)
+        with _LOADING:
+            if name not in self.__dict__:
+                self.__dict__.update(self._load_catalog())
+        return self.__dict__[name]
+
+    def _load_catalog(self) -> dict[str, Any]:
+        read: dict[str, Any] = {
+            "schema_version": 1,
+            "catalog_version": "6.8.0",
+            "catalog_sha256": "",
+            "categories": {},
+            "_raw_skills": [],
+            "_by_slug": {},
+        }
         if not self.catalog_path.is_file() or self.catalog_path.is_symlink():
-            return
+            return read
         raw_bytes = self.catalog_path.read_bytes()
-        self.catalog_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        cache_key = (str(self.catalog_path.resolve()), self.catalog_sha256)
-        if not self._custom_guard:
+        digest = hashlib.sha256(raw_bytes).hexdigest()
+        read["catalog_sha256"] = digest
+        cache_key = (str(self.catalog_path.resolve()), digest)
+        default_guard = type(self._guard) is LearningSecurityGuard
+        if not self._custom_guard and (not default_guard or digest in _REFUSED):
             cached = _CATALOG_CACHE.get(cache_key)
             if cached is not None:
                 sc_ver, cat_ver, cats, loaded_c, by_slug_c = cached
-                self.schema_version = sc_ver
-                self.catalog_version = cat_ver
-                self.categories = dict(cats)
-                self._raw_skills = [dict(x) for x in loaded_c]
-                self._by_slug = {k: dict(v) for k, v in by_slug_c.items()}
-                return
+                return {
+                    "schema_version": sc_ver,
+                    "catalog_version": cat_ver,
+                    "catalog_sha256": digest,
+                    "categories": dict(cats),
+                    "_raw_skills": [dict(x) for x in loaded_c],
+                    "_by_slug": {k: dict(v) for k, v in by_slug_c.items()},
+                }
         data = json.loads(raw_bytes.decode("utf-8"))
-        self.schema_version = int(data.get("schema_version") or 1)
-        self.catalog_version = str(data.get("catalog_version") or "6.8.0")
-        self.categories = {str(k): str(v) for k, v in (data.get("categories") or {}).items()}
+        read["schema_version"] = int(data.get("schema_version") or 1)
+        read["catalog_version"] = str(data.get("catalog_version") or "6.8.0")
+        read["categories"] = {str(k): str(v) for k, v in (data.get("categories") or {}).items()}
 
         loaded: list[dict[str, Any]] = []
         by_slug: dict[str, dict[str, Any]] = {}
-        for item in data.get("skills") or []:
+        known = _REFUSED.get(digest) if default_guard else None
+        refused: set[int] = set()
+        for number, item in enumerate(data.get("skills") or []):
             if not isinstance(item, dict):
                 continue
             slug = str(item.get("slug") or "").strip().lower()
@@ -507,8 +527,8 @@ class BundledSkillLibrary:
                 " ".join(str(p) for p in (item.get("preconditions") or [])),
                 " ".join(str(v) for v in (item.get("verification") or [])),
             ]
-            verdict = self._guard.inspect_text(" ".join(text_parts), max_len=6000)
-            if not verdict.allowed:
+            if number in known if known is not None else not self._guard.inspect_text(" ".join(text_parts), max_len=6000).allowed:
+                refused.add(number)
                 continue
 
             entry = dict(item)
@@ -518,19 +538,25 @@ class BundledSkillLibrary:
             loaded.append(entry)
             by_slug[slug] = entry
 
+        if known is None and default_guard:
+            if len(_REFUSED) >= 16:
+                _REFUSED.clear()
+            _REFUSED[digest] = frozenset(refused)
+
         if not self._custom_guard:
             if len(_CATALOG_CACHE) >= 8:
                 _CATALOG_CACHE.clear()
             _CATALOG_CACHE[cache_key] = (
-                self.schema_version,
-                self.catalog_version,
-                dict(self.categories),
+                read["schema_version"],
+                read["catalog_version"],
+                dict(read["categories"]),
                 [dict(x) for x in loaded],
                 {k: dict(v) for k, v in by_slug.items()},
             )
 
-        self._raw_skills = loaded
-        self._by_slug = by_slug
+        read["_raw_skills"] = loaded
+        read["_by_slug"] = by_slug
+        return read
 
     @property
     def count(self) -> int:

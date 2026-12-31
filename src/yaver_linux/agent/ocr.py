@@ -70,18 +70,20 @@ class _IsolatedRapidOcrClient:
         self._last_used = time.monotonic()
 
     def _idle_after(self) -> float:
-        """How long the loaded models may stay: shorter when the computer is short of memory."""
-        try:
-            with open("/proc/meminfo", encoding="ascii") as fh:
-                free = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))
-        except (OSError, StopIteration, ValueError):
-            free = None
-        if free is not None and free <= 2_000_000:
+        """How long the loaded models may stay: shorter when the computer is short of memory.
+        A small computer keeps them too while it has >= 700 MiB to spare (2026-12-28)."""
+        if builtins.open is not _ORIG_OPEN:
+            try:
+                with open("/proc/meminfo", encoding="ascii") as fh:
+                    free_kb = next(int(line.split()[1]) for line in fh if line.startswith("MemAvailable:"))
+                return self.idle_timeout_s if free_kb > 2_000_000 else min(self.idle_timeout_s, 15.0)
+            except (OSError, StopIteration, ValueError):
+                return self.idle_timeout_s
+        from ..workload_state import light_profile, read_memory_pressure
+        said = read_memory_pressure()
+        free = said.get("mem_available_mib")
+        if said.get("memory_pressure") or (free is not None and free < (700 if light_profile() else 1950)):
             return min(self.idle_timeout_s, 15.0)
-        if builtins.open is _ORIG_OPEN:
-            from ..workload_state import light_profile, read_memory_pressure
-            if light_profile() or read_memory_pressure().get("memory_pressure"):
-                return min(self.idle_timeout_s, 15.0)
         return self.idle_timeout_s
 
     def _schedule_idle_locked(self, after: float | None = None) -> None:
@@ -113,8 +115,17 @@ class _IsolatedRapidOcrClient:
                 self._warming = False
         threading.Thread(target=load, name="yaver-ocr-warm", daemon=True).start()
 
-    def run_ocr(self, png_bytes: bytes, *, timeout_s: float = 12.0) -> dict[str, Any]:
-        return self._ask({"op": "ocr", "png_b64": base64.b64encode(png_bytes).decode("ascii")}, timeout_s=timeout_s)
+    def run_ocr(
+        self,
+        png_bytes: bytes,
+        *,
+        timeout_s: float = 12.0,
+        region: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, Any]:
+        req: dict[str, Any] = {"op": "ocr", "png_b64": base64.b64encode(png_bytes).decode("ascii")}
+        if region is not None:
+            req["region"] = [int(v) for v in region]
+        return self._ask(req, timeout_s=timeout_s)
 
     def _ask(self, request: dict[str, Any], *, timeout_s: float, idle_s: float | None = None) -> dict[str, Any]:
         with self._lock:
@@ -355,6 +366,7 @@ def extract_text_from_png(
     png_bytes: bytes,
     *,
     crop_box: tuple[int, int, int, int] | None = None,
+    region: tuple[int, int, int, int] | None = None,
     timeout_s: float = 12.0,
     return_details: bool = False,
 ) -> dict[str, Any]:
@@ -363,7 +375,13 @@ def extract_text_from_png(
     is_jpg = bool(png_bytes and png_bytes.startswith(b"\xff\xd8") and png_bytes.endswith(b"\xff\xd9"))
     if not (is_png or is_jpg) or len(png_bytes) > 12_000_000:
         return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Geçersiz görüntü verisi."}
-    cached_hit = _ocr_cache_get(png_bytes, crop_box, return_details)
+    norm_reg = (
+        (max(0, int(region[0])), max(0, int(region[1])), max(1, int(region[2])), max(1, int(region[3])))
+        if crop_box is None and isinstance(region, (tuple, list)) and len(region) == 4
+        else None
+    )
+    cache_region = crop_box if crop_box is not None else norm_reg
+    cached_hit = _ocr_cache_get(png_bytes, cache_region, return_details)
     if cached_hit is not None:
         return cached_hit
     data = png_bytes
@@ -390,7 +408,7 @@ def extract_text_from_png(
     t0 = time.monotonic()
     info = evaluate_ocr_backends()
     if info["rapidocr_installed"]:
-        res = _OCR_WORKER.run_ocr(data, timeout_s=timeout_s)
+        res = _OCR_WORKER.run_ocr(data, timeout_s=timeout_s, region=norm_reg)
         if res.get("ok"):
             raw_text = str(res.get("text") or "")
             items = list(res.get("items") or []) if return_details else []
@@ -398,6 +416,7 @@ def extract_text_from_png(
             out = {
                 "ok": True,
                 "backend": "rapidocr_isolated",
+                "mode": str(res.get("mode") or ("cache" if res.get("cache_hit") else ("region" if cache_region is not None else "full"))),
                 "duration_ms": int(round((time.monotonic() - t0) * 1000)),
                 "text": wrapped.text,
                 "raw_text": raw_text,
@@ -405,7 +424,7 @@ def extract_text_from_png(
             }
             if return_details:
                 out["items"] = items
-            _ocr_cache_put(png_bytes, crop_box, return_details, out)
+            _ocr_cache_put(png_bytes, cache_region, return_details, out)
             return out
         return {"ok": False, "backend": "rapidocr_isolated", "text": "", "raw_text": "", "items": [], "error": str(res.get("error") or "OCR başarısız.")[:200]}
 
@@ -413,7 +432,7 @@ def extract_text_from_png(
         tres = run_tesseract_ocr(data, psm=6, timeout_s=timeout_s)
         if return_details:
             tres["items"] = [{"text": ln, "score": 0.7} for ln in str(tres.get("raw_text") or "").splitlines() if ln.strip()]
-        _ocr_cache_put(png_bytes, crop_box, return_details, tres)
+        _ocr_cache_put(png_bytes, cache_region, return_details, tres)
         return tres
 
     return {"ok": False, "backend": "none", "text": "", "raw_text": "", "items": [], "error": "Kurulu OCR motoru yok."}

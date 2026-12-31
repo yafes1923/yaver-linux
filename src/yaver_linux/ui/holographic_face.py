@@ -7,6 +7,7 @@ TTS ses seviyesine bağlı konuşma/çene hareketleri. Qt6 QSGGeometryNode ile d
 from __future__ import annotations
 
 import ctypes
+from functools import lru_cache
 import math
 from PySide6.QtCore import Property, Signal
 from PySide6.QtGui import QColor
@@ -33,11 +34,16 @@ def _ensure_vertex_dtype():
     return _VERTEX_DTYPE_CACHE
 
 
-def _ensure_head_mesh():
+@lru_cache(maxsize=1)
+def _head_mesh():
     global _HEAD_MESH_CACHE
-    if _HEAD_MESH_CACHE is None:
-        _HEAD_MESH_CACHE = _build_holographic_head_geometry()
+    _ensure_vertex_dtype()
+    _HEAD_MESH_CACHE = _build_holographic_head_geometry()
     return _HEAD_MESH_CACHE
+
+
+def _ensure_head_mesh():
+    return _head_mesh()
 
 
 def __getattr__(name: str):
