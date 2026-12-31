@@ -2,6 +2,7 @@
 from copy import deepcopy
 import re
 import sqlite3
+import threading
 import time
 from urllib.parse import urlsplit
 from .brave import BraveSearch
@@ -17,6 +18,21 @@ from .budget import SearchBudget
 
 from typing import Protocol, runtime_checkable
 from ..time_format import TURKEY_TZ
+
+_FRESH_QUERY_RE = re.compile(
+    r'(?<!\w)(?:hava(?:\s+durumu)?|fiyat\w*|haber\w*|bug[uü]n|son\s+dakika|'
+    r'son\s+geli[sş]me\w*|son\s+s[uü]r[uü]m\w*|en\s+son|son|g[uü]ncel|'
+    r'canl[ıi]|[sş]u\s+an|anl[ıi]k|dolar|euro|alt[ıi]n|kur\w*|borsa|kripto|'
+    r'bitcoin|weather|price\w*|news|today|latest)(?!\w)',
+    re.IGNORECASE,
+)
+
+
+def is_fresh_query(query, *, recent=False, kind='web'):
+    """Return True when a query asks for time-sensitive information."""
+    if recent or kind == 'news':
+        return True
+    return bool(_FRESH_QUERY_RE.search(str(query or '')))
 
 
 @runtime_checkable
@@ -86,6 +102,8 @@ class SearchBroker:
         self.brave_retry_after=0;self.last_brave_error=''
         self.serper_retry_after=0;self.last_serper_error=''
         self.index_retry_after={}
+        self.searx_retry_after={};self.last_searx_error=''
+        self._inflight={};self._inflight_lock=threading.Lock()
         self.budget=budget or SearchBudget();self.serper_budget=serper_budget or SerperBudget()
         self.exa_budget=exa_budget or ExaBudget()
         self.tavily_budget=tavily_budget or TavilyBudget()
@@ -139,11 +157,38 @@ class SearchBroker:
             self.request_calls += 1
 
         try:
-            return adapter.search(query, kind=kind, mode=mode, locale=locale, plan=plan, reserve=reserve)
+            out = adapter.search(query, kind=kind, mode=mode, locale=locale, plan=plan, reserve=reserve)
+            self.index_retry_after.pop(provider, None)
+            return out
         except ResearchError as exc:
             if exc.code == 'rate_limit':
                 self.index_retry_after[provider] = self.clock() + max(1, min(300, exc.retry_after or 60))
+            elif exc.code == 'quota':
+                self.index_retry_after[provider] = self.clock() + 300
+            elif (
+                exc.code in ('timeout', 'network', 'server', 'dns', 'tls', 'auth', 'forbidden', 'provider')
+                or (exc.code == 'http' and (exc.status or 0) >= 500)
+            ):
+                self.index_retry_after[provider] = self.clock() + max(1, min(300, exc.retry_after or 60))
             raise
+
+    def _call_searx(self, outbound, endpoint, recent, kind, searx_lang):
+        from .errors import ResearchError
+        if self.clock() < self.searx_retry_after.get(endpoint, 0):
+            raise ResearchError('timeout', (self.last_searx_error + ' ' if self.last_searx_error else '') + 'SearXNG geçici olarak beklemede; otomatik tekrar yapılmadı.')
+        try:
+            try:
+                res = self.searx.search(outbound, endpoint, recent, kind, language=searx_lang)
+            except TypeError:
+                res = self.searx.search(outbound, endpoint, recent, kind)
+        except (ValueError, OSError) as exc:
+            msg = str(exc) if isinstance(exc, ValueError) else 'Yedek arama sunucusuna ağ bağlantısı kurulamadı.'
+            if 'okunabilir genel web sonucu döndürmedi' not in msg and 'görsel yedeği bu sürümde desteklenmiyor' not in msg:
+                self.last_searx_error = msg
+                self.searx_retry_after[endpoint] = self.clock() + 60
+            raise
+        self.searx_retry_after.pop(endpoint, None)
+        return res
 
     def _serper_ready(self, serper_configured):
         if not serper_configured:
@@ -367,14 +412,66 @@ class SearchBroker:
             key=(provider,outbound.casefold(),kind,index_configured,index_mode,loc.get('country'),loc.get('search_lang'),
                  plan_time_key,bool((plan or {}).get('calendar_week') or (plan or {}).get('news_calendar_week')),
                  datetime.now(TURKEY_TZ).date() if plan_time_key else None)
-        ttl=60 if recent or kind in ('news','images') else 300
+        fresh_intent = is_fresh_query(query, recent=recent, kind=kind)
+        ttl=60 if fresh_intent or kind=='images' else 300
         if max_age is not None:ttl=min(ttl,max(0,int(max_age)))
-        old=self.cache.get(key)
+        with self._inflight_lock:
+            old=self.cache.get(key)
         if (not force or indexed) and old and self.clock()-old[0]<ttl:
             result=deepcopy(old[1]);result['cached']=True;result['cache_age_seconds']=round(self.clock()-old[0],3)
             self.last_routing=dict(result.get('routing',{}),cached=True)
             return result
 
+        # Singleflight coalescing for concurrent identical requests (never coalesce force=True)
+        leader = False
+        inflight_entry = None
+        if not force:
+            with self._inflight_lock:
+                existing = self._inflight.get(key)
+                if existing is not None:
+                    inflight_entry = existing
+                else:
+                    inflight_entry = {'event': threading.Event(), 'result': None, 'error': None}
+                    self._inflight[key] = inflight_entry
+                    leader = True
+            if not leader and inflight_entry is not None:
+                inflight_entry['event'].wait(timeout=15.0)
+                if inflight_entry['result'] is not None:
+                    result = deepcopy(inflight_entry['result'])
+                    result['cached'] = True
+                    result['cache_age_seconds'] = 0.0
+                    self.last_routing = dict(result.get('routing', {}), cached=True)
+                    return result
+                if inflight_entry['error'] is not None:
+                    raise inflight_entry['error']
+
+        try:
+            result = self._execute_search(
+                query=query, outbound=outbound, kind=kind, recent=recent, provider=provider,
+                endpoint=endpoint, configured=configured, serper_configured=serper_configured,
+                exa_configured=exa_configured, exa_mode=exa_mode,
+                tavily_configured=tavily_configured, tavily_mode=tavily_mode,
+                want_context=want_context, loc=loc, language=language, plan=plan,
+                indexed=indexed, index_configured=index_configured, index_mode=index_mode, key=key,
+            )
+            if leader and inflight_entry is not None:
+                inflight_entry['result'] = deepcopy(result)
+            return result
+        except BaseException as exc:
+            if leader and inflight_entry is not None:
+                inflight_entry['error'] = exc
+            raise
+        finally:
+            if leader and inflight_entry is not None:
+                with self._inflight_lock:
+                    if self._inflight.get(key) is inflight_entry:
+                        self._inflight.pop(key, None)
+                inflight_entry['event'].set()
+
+    def _execute_search(self, *, query, outbound, kind, recent, provider, endpoint, configured,
+                        serper_configured, exa_configured, exa_mode, tavily_configured, tavily_mode,
+                        want_context, loc, language, plan, indexed, index_configured, index_mode, key):
+        from .errors import ResearchError
         warning='';result=None
         routing={'mode':'auto' if provider=='auto' else 'manual','requested':provider,'selected':'','fallback_used':False,'reason':'','attempted':[]}
 
@@ -462,10 +559,7 @@ class SearchBroker:
                     routing['attempted'].append('searxng')
                     try:
                         searx_lang = 'en-US' if (language == 'en' or loc.get('search_lang') == 'en') else 'tr-TR'
-                        try:
-                            result = self.searx.search(outbound, endpoint, recent, kind, language=searx_lang)
-                        except TypeError:
-                            result = self.searx.search(outbound, endpoint, recent, kind)
+                        result = self._call_searx(outbound, endpoint, recent, kind, searx_lang)
                         routing.update(selected='searxng', fallback_used=bool(order))
                         warning = ((errors[-1] + ' ') if errors else '') + 'Yapılandırılmış SearXNG yedeği kullanıldı.'
                     except (ValueError, OSError) as exc:
@@ -516,10 +610,7 @@ class SearchBroker:
                 routing['attempted'].append('searxng')
                 try:
                     searx_lang = 'en-US' if (language == 'en' or loc.get('search_lang') == 'en') else 'tr-TR'
-                    try:
-                        result=self.searx.search(outbound,endpoint,recent,kind,language=searx_lang)
-                    except TypeError:
-                        result=self.searx.search(outbound,endpoint,recent,kind)
+                    result = self._call_searx(outbound, endpoint, recent, kind, searx_lang)
                 except (ValueError,OSError) as exc:
                     detail=str(exc) if isinstance(exc,ValueError) else 'Yedek arama sunucusuna ağ bağlantısı kurulamadı.'
                     raise ValueError((warning+' ' if warning else '')+'SearXNG yedeği başarısız: '+detail) from None
@@ -534,8 +625,9 @@ class SearchBroker:
             for idx, h in enumerate(result.get('hits') or [], 1)
         ]
         result=dict(result,hits=norm_hits,warning=warning,cached=False,routing=dict(routing))
-        self.cache[key]=(self.clock(),deepcopy(result))
-        while len(self.cache)>64:self.cache.pop(next(iter(self.cache)))
+        with self._inflight_lock:
+            self.cache[key]=(self.clock(),deepcopy(result))
+            while len(self.cache)>64:self.cache.pop(next(iter(self.cache)))
         return result
 
     @staticmethod

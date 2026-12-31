@@ -31,7 +31,7 @@ from ..memory_store import credential
 from ..network.providers import VERIFIED_PUBLIC_PROVIDERS
 from ..network.ranking import classify_source_authority, rrf_merge, score_and_rank_hits
 from ..network.relevance import cross_lingual_technical_terms
-from ..network.search import SearchBroker
+from ..network.search import SearchBroker, is_fresh_query
 from ..network.search_order import PROVIDER_LABELS, available_order, effective_provider, valid_order
 from ..network.web import read_page as default_read_page, request as default_http_request
 from ..security import PolicyError
@@ -320,11 +320,13 @@ class WebResearchToolService:
             except PolicyError:
                 continue
 
+        fresh_q = is_fresh_query(clean_q, recent=bool(recent), kind=search_kind)
         cache_key = (tuple(q.casefold() for q in queries_to_run), lang_code, bool(recent), search_kind, provider, manual_order,
                      endpoint, tuple(flags.items()), max_n, bool(allow_retail))
-        cached_hit = self._search_cache.get(cache_key)
-        if cached_hit and (time.monotonic() - cached_hit[0]) <= 120.0:
-            return dict(cached_hit[1], cached=True, elapsed_ms=0)
+        if not fresh_q:
+            cached_hit = self._search_cache.get(cache_key)
+            if cached_hit and (time.monotonic() - cached_hit[0]) <= 120.0:
+                return dict(cached_hit[1], cached=True, elapsed_ms=0)
 
         ranked_lists: list[list[dict[str, Any]]] = []
         used_providers: list[str] = []
@@ -382,11 +384,13 @@ class WebResearchToolService:
             raise ValueError(" ".join(failures)[:600] or "Bu arama için istek sınırına ulaşıldı.")
 
         # Zero-cost authoritative public API fast path for Steam free games / promotions (avoids consuming paid search credits!)
+        public_search_attempted = False
         is_steam_free_query = bool(
             re.search(r"(?i)\bsteam\b", clean_q)
             and re.search(r"(?i)(?:ücretsiz|ucretsiz|bedava|free|indirim|kampanya|hafta\s*sonu|weekend|giveaway|dağıt|dagit)", clean_q)
         )
         if is_steam_free_query and not callable(self._public_search_fallback) and isinstance(self._broker, SearchBroker):
+            public_search_attempted = True
             try:
                 from ..network import public_search as _ps
                 steam_hits = list(_ps.search_public_web(clean_q, language=lang_code, limit=min(max_n, 8)) or [])
@@ -398,7 +402,9 @@ class WebResearchToolService:
                 pass
 
         if not ranked_lists:
-            with ThreadPoolExecutor(max_workers=min(3, len(queries_to_run)), thread_name_prefix="jarvis-wsearch") as pool:
+            pool = ThreadPoolExecutor(max_workers=min(3, len(queries_to_run)), thread_name_prefix="jarvis-wsearch")
+            timed_out = False
+            try:
                 futs = [(q_item, pool.submit(_run_one_search, q_item)) for q_item in queries_to_run]
                 for q_item, fut in futs:
                     if cancel_event and cancel_event.is_set():
@@ -417,7 +423,11 @@ class WebResearchToolService:
                         err_s = "Arama sunucusu 9 sn içinde yanıt vermedi (timeout)." if isinstance(exc, TimeoutError) else str(exc)[:180]
                         errors.append(err_s)
                         if "timeout" in err_s.casefold() or "timed out" in err_s.casefold():
+                            timed_out = True
                             break
+            finally:
+                # Never block exiting on a stalled provider thread after timeout
+                pool.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
         # Verified alternative source fallback when primary provider fails or yields 0 usable dated news leads
         has_any_hits = bool(ranked_lists and any(ranked_lists))
@@ -507,6 +517,7 @@ class WebResearchToolService:
             )
             if (
                 (not ranked_lists or not has_dated_now)
+                and not public_search_attempted
                 and not (cancel_event and cancel_event.is_set())
                 and (callable(self._public_search_fallback) or isinstance(self._broker, SearchBroker))
             ):
@@ -527,8 +538,6 @@ class WebResearchToolService:
                             )
                             or []
                         )
-                        if not pub_hits and search_kind != "news":
-                            pub_hits = list(self._wikipedia_public_search(clean_q, language=lang_code, limit=min(max_n, 6)) or [])
                         pub_label = "Ücretsiz Resmî/RSS Arama"
                     if pub_hits:
                         ranked_lists.append(pub_hits)
@@ -641,10 +650,11 @@ class WebResearchToolService:
             "untrusted": wrapped,
             "summary": f"'{clean_q}' için {len(rows)} kaynak bulundu ({', '.join(used_providers) or provider}).",
         }
-        if len(self._search_cache) >= 32:
-            oldest_k = min(self._search_cache, key=lambda k: self._search_cache[k][0])
-            self._search_cache.pop(oldest_k, None)
-        self._search_cache[cache_key] = (time.monotonic(), dict(payload))
+        if not fresh_q:
+            if len(self._search_cache) >= 32:
+                oldest_k = min(self._search_cache, key=lambda k: self._search_cache[k][0])
+                self._search_cache.pop(oldest_k, None)
+            self._search_cache[cache_key] = (time.monotonic(), dict(payload))
         return payload
 
     def web_read_page(
