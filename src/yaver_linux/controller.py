@@ -13569,6 +13569,7 @@ class Controller(QObject):
     # --- Masaüstü Motoru (tools/mk1/yk/surec.py) ---
 
     def _can_start_motor_agy(self) -> tuple[bool, str]:
+        # `stage` açık bağlantıda hep "server"dır, meşgullük bildirmez: yanıt sürüyorsa ya da bağlantı henüz kurulmadıysa beklenir.
         acp = getattr(self, 'acp_provider', None)
         if acp is not None:
             proc = getattr(acp, 'process', None)
@@ -13578,7 +13579,7 @@ class Controller(QObject):
                     running = proc.state() != QProcess.ProcessState.NotRunning
                 except Exception:
                     running = False
-            if running and (self._busy or getattr(acp, 'stage', 'closed') in ('server', 'identity', 'prompt')):
+            if running and (self._busy or getattr(acp, 'busy', False) or not getattr(acp, 'ready', False)):
                 return False, 'Birinci Antigravity (agy) süreci şu an meşgul; aynı anda iki model süreci açılmaz.'
         return True, ''
 

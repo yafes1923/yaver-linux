@@ -34,6 +34,34 @@ class SteeringTests(unittest.TestCase):
             self.assertEqual(once - sonra, eski & once)
             self.assertIn("desktop_run_task", sonra)
 
+    def test_engine_starts_while_the_chat_connection_is_open_but_idle(self):
+        """31 Aralık: açık bağlantı "meşgul" sayılıyor, MK v1 hiç başlamıyordu."""
+        import tempfile
+        from unittest import mock
+        from PySide6.QtCore import QProcess
+        from PySide6.QtWidgets import QApplication
+        from yaver_linux.controller import Controller
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as d:
+            c = Controller(Path(d), auto_connect=False)
+            asil = c.acp_provider
+            try:
+                for calisiyor, sohbet, yanit, hazir, beklenen in (
+                        (True, False, False, True, True),  # bağlı ve boşta
+                        (True, True, False, True, False),  # sohbet turu sürüyor
+                        (True, False, True, True, False),  # model yanıt üretiyor
+                        (True, False, False, False, False),  # bağlantı kuruluyor
+                        (False, False, False, False, True)):  # süreç yok
+                    durum = QProcess.ProcessState.Running if calisiyor else QProcess.ProcessState.NotRunning
+                    c.acp_provider = SimpleNamespace(process=mock.Mock(state=lambda s=durum: s), stage="server" if calisiyor else "closed", busy=yanit, ready=hazir)
+                    c._busy = sohbet
+                    self.assertEqual(c._can_start_motor_agy()[0], beklenen, (calisiyor, sohbet, yanit, hazir))
+            finally:
+                c._busy = False
+                c.acp_provider = asil
+                c.close()
+        self.assertIsNotNone(app)
+
     def test_real_controller_binds_engine_to_real_agent(self):
         """Sahte ajan kullanılmaz: bağlantı kurulmazsa modelin çağrısı motora hiç ulaşmaz."""
         import tempfile
