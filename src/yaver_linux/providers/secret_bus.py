@@ -17,8 +17,9 @@ import threading
 
 
 _NAME, _ROOT, _API = "org.freedesktop.secrets", "/org/freedesktop/secrets", "org.freedesktop.Secret"
-# What `agy` itself asks the store for; seen on a private bus with an empty home, 2026-12-25.
-_LOGIN = {"service": "gemini", "username": "antigravity"}
+# What `agy` itself asks the store for: up to 1.6.6 (seen on a private bus with an empty home, 2026-12-25) and since 1.6.7.
+# Whole names only: the service name alone could also match an entry of another program.
+_LOGINS = tuple({"service": "gemini", "username": name} for name in ("antigravity", "antigravity-unified"))
 _ITEM = re.compile(rf"{_ROOT}/collection/\w+/\w+")
 _OPEN = (f"{_API}.Service.OpenSession@{_ROOT}", f"{_API}.Service.Unlock@{_ROOT}", f"org.freedesktop.DBus.Properties.Get@{_ROOT}",
          *(f"{_API}.Collection.{call}@{_ROOT}/{place}/*" for call in ("SearchItems", "CreateItem") for place in ("collection", "aliases")),
@@ -35,15 +36,18 @@ def login_items(address: str) -> tuple[str, ...]:
     busctl = Path("/usr/bin/busctl")
     if not busctl.is_file():
         return ()
-    pairs = [text for pair in _LOGIN.items() for text in pair]
-    try:
-        answer = subprocess.run([str(busctl), f"--address={address}", "--json=short", "--timeout=3", "call", _NAME, _ROOT, f"{_API}.Service",
-                                 "SearchItems", "a{ss}", str(len(_LOGIN)), *pairs], capture_output=True, text=True, timeout=5, check=False)
-        found = json.loads(answer.stdout)["data"] if answer.returncode == 0 else []
-        found = found if isinstance(found, list) else []
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
-        return ()
-    return tuple(sorted({item for part in found if isinstance(part, list) for item in part if isinstance(item, str) and _ITEM.fullmatch(item)}))
+    items: set[str] = set()
+    for login in _LOGINS:
+        pairs = [text for pair in login.items() for text in pair]
+        try:
+            answer = subprocess.run([str(busctl), f"--address={address}", "--json=short", "--timeout=3", "call", _NAME, _ROOT, f"{_API}.Service",
+                                     "SearchItems", "a{ss}", str(len(login)), *pairs], capture_output=True, text=True, timeout=5, check=False)
+            found = json.loads(answer.stdout)["data"] if answer.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+            continue
+        items.update(item for part in (found if isinstance(found, list) else []) if isinstance(part, list)
+                     for item in part if isinstance(item, str) and _ITEM.fullmatch(item))
+    return tuple(sorted(items))
 
 
 class SecretBus:

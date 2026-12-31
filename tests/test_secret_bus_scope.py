@@ -32,7 +32,20 @@ class Lookup(unittest.TestCase):
         found, argv = self.ask(json.dumps({"type": "aoao", "data": [[ITEM], [ITEM[:-1] + "8"]]}))
         self.assertEqual(found, (ITEM, ITEM[:-1] + "8"))
         self.assertIn("SearchItems", argv)
-        self.assertEqual(argv[-4:], ["service", "gemini", "username", "antigravity"])
+        self.assertEqual(argv[-4:], ["service", "gemini", "username", "antigravity-unified"])
+
+    def test_old_and_new_login_names_are_asked_for_by_their_whole_name(self):
+        """agy 1.6.7 renamed its entry; with only the old name Yaver said the owner was signed out (2026-12-31)."""
+        new = ITEM[:-1] + "9"
+
+        def answer(argv, **_):
+            if argv[-1] == "antigravity":
+                raise B.subprocess.TimeoutExpired(argv, 5)  # one name without an answer does not hide the other
+            return SimpleNamespace(returncode=0, stdout=json.dumps({"data": [[new], []]}))
+        with mock.patch.object(B.Path, "is_file", return_value=True), mock.patch.object(B.subprocess, "run", side_effect=answer) as run:
+            self.assertEqual(B.login_items("unix:path=/x"), (new,))
+        self.assertEqual([call[0][0][-5:] for call in run.call_args_list],
+                         [["2", "service", "gemini", "username", name] for name in ("antigravity", "antigravity-unified")])
 
     def test_a_strange_answer_opens_nothing(self):
         for data in ("", "[]", '{"data": null}', json.dumps({"data": [["/org/freedesktop/secrets/collection/*"], [ITEM + " --talk=x", 5], "x"]})):

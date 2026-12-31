@@ -38,6 +38,7 @@ DESKTOP_ENGINE_IDLE_TIMEOUT_S = 120.0
 DESKTOP_ENGINE_DESKTOP_FILENAME = "yaver-desktop-engine.desktop"
 DESKTOP_ENGINE_DEFAULT_TIMEOUT_S = 180.0
 DESKTOP_ENGINE_APPROVAL_TIMEOUT_S = 60.0
+DESKTOP_ENGINE_READY_TIMEOUT_S = 30.0  # agy oturumu: ölçülen 3-8 sn, yük altında 15 sn yetmedi (31 Aralık)
 DESKTOP_ENGINE_STDERR_MAX_BYTES = 1024 * 1024  # 1 MB
 DESKTOP_ENGINE_FOLLOWUP_WINDOW_S = 300.0  # 5 dakika
 DESKTOP_RUN_TASK_CAPABILITY = "desktop.run_task"
@@ -1147,7 +1148,7 @@ class DesktopEngine:
             str(approval_s),
         ]
 
-    def start(self, *, mode: str | None = None, socket_path: str | None = None, ready_timeout_s: float = 15.0) -> None:
+    def start(self, *, mode: str | None = None, socket_path: str | None = None, ready_timeout_s: float = DESKTOP_ENGINE_READY_TIMEOUT_S) -> None:
         with self._lock:
             if mode is not None:
                 self._mode = "tam" if str(mode).strip().lower() in ("tam", "root") else "oneri"

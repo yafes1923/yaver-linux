@@ -6,6 +6,8 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 ### Güvenlik ve Düzeltmeler
 - **MK v1, yazarken odak denetimi:** Bir alan doldurulurken seçme ve silme tuşlarından hemen önce odağın hâlâ o alanda olduğu denetlenir. Yazı yarıda kalırsa kaç harfin yazıldığı bildirilir.
+- **Google girişi:** `agy` 1.6.7 anahtarlıktaki giriş kaydının adını değiştirdi; Yaver artık eski ve yeni adı tanır. Anahtarlıktaki başka kayıtlar kapalı kalır.
+- **MK v1, başlama süresi:** `agy` yavaş açıldığında görev 15 yerine 30 saniyeye kadar bekler.
 - **MK v1, Qt çökme önlemi:** Yerel programlarda etiket, başlık ve düz yazıların içi sorulmaz; Qt 6.8 bağlantılı yazılarda bu soruda çökebiliyor. Web sayfalarının okunması değişmedi.
 
 ## [0.4.0] - 2026-12-31
