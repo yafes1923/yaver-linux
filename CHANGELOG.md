@@ -8,6 +8,8 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - **MK v1, yazarken odak denetimi:** Bir alan doldurulurken seçme ve silme tuşlarından hemen önce odağın hâlâ o alanda olduğu denetlenir. Yazı yarıda kalırsa kaç harfin yazıldığı bildirilir.
 - **Google girişi:** `agy` 1.6.7 anahtarlıktaki giriş kaydının adını değiştirdi; Yaver artık eski ve yeni adı tanır. Anahtarlıktaki başka kayıtlar kapalı kalır.
 - **MK v1 başlamıyordu:** Açık ama boşta duran sohbet bağlantısı artık "meşgul" sayılmaz; masaüstü görevi başlar.
+- **MK v1, temiz oturum:** Her görevden sonra aynı `agy` sürecinde yeni oturum açılır; önceki görevin metni ve ekranı sonrakine geçmez. Oturum yenilenemezse MK v1 kapanır ve sonraki görevde temiz açılır.
+- **MK v1, sıcak bekleme:** Boşta kapanma süresi 2 dakikadan 10 dakikaya çıktı. Bellek azalırsa MK v1 beklemeden kapanır.
 - **MK v1, başlama süresi:** `agy` yavaş açıldığında görev 15 yerine 30 saniyeye kadar bekler.
 - **MK v1, Qt çökme önlemi:** Yerel programlarda etiket, başlık ve düz yazıların içi sorulmaz; Qt 6.8 bağlantılı yazılarda bu soruda çökebiliyor. Web sayfalarının okunması değişmedi.
 

@@ -34,7 +34,9 @@ from ..providers.quota_state import ProviderQuotaLedger, classify_quota_text
 
 DESKTOP_ENGINE_NAME = "MK v1"  # laboratuvar sürümü: y19
 DESKTOP_ENGINE_MODEL = "gemini-helium-low"
-DESKTOP_ENGINE_IDLE_TIMEOUT_S = 120.0
+DESKTOP_ENGINE_IDLE_TIMEOUT_S = 600.0
+DESKTOP_ENGINE_MEMORY_CHECK_S = 15.0  # boşta beklerken bellek baskısına bakma aralığı (agy ~290 MB tutar)
+DESKTOP_ENGINE_RENEW_TIMEOUT_S = 10.0  # görev sonrası temiz oturum; ölçülen 0,3-0,5 sn
 DESKTOP_ENGINE_DESKTOP_FILENAME = "yaver-desktop-engine.desktop"
 DESKTOP_ENGINE_DEFAULT_TIMEOUT_S = 180.0
 DESKTOP_ENGINE_APPROVAL_TIMEOUT_S = 60.0
@@ -875,6 +877,14 @@ class EngineTaskResult:
     error: str = ""
 
 
+def _system_memory_pressure() -> bool:
+    from ..workload_state import read_memory_pressure
+    try:
+        return bool(read_memory_pressure().get("memory_pressure"))
+    except Exception:
+        return False
+
+
 class DesktopEngine:
     """`motor/yk/surec.py muhafiz` için tek süreç yaşam döngüsü yöneticisi."""
 
@@ -897,6 +907,7 @@ class DesktopEngine:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_build_progress: Callable[[BuildStatus], None] | None = None,
         audit_log: Callable[[str, str], None] | None = None,
+        memory_pressure: Callable[[], bool] | None = None,
     ) -> None:
         self.motor_dir = Path(motor_dir) if motor_dir is not None else default_motor_dir()
         self.log_dir = Path(log_dir) if log_dir is not None else Path(
@@ -916,8 +927,13 @@ class DesktopEngine:
         self._on_event = on_event
         self._on_build_progress = on_build_progress
         self._audit_log = audit_log
+        self._memory_pressure = memory_pressure or _system_memory_pressure
 
         self._lock = threading.RLock()
+        self._close_lock = threading.RLock()  # yeni açılış, süren kapanışın bitmesini bekler; ikinci agy açılmaz
+        self._renew_thread: threading.Thread | None = None
+        self._renew_done = threading.Event()
+        self._session_clean = False  # yalnız motorun "hazir" yanıtı True yapar
         self._proc: subprocess.Popen[bytes] | None = None
         self._bridge: ModelLineBridge | None = None
         self._external_socket_path: str = ""
@@ -1108,7 +1124,8 @@ class DesktopEngine:
                 self._idle_timer = None
             if self._proc is None or self._proc.poll() is not None or self._busy:
                 return
-            t = threading.Timer(self.idle_timeout_s, self._on_idle_timeout)
+            left = self.idle_timeout_s - (time.monotonic() - self._last_activity)
+            t = threading.Timer(max(0.01, min(left, DESKTOP_ENGINE_MEMORY_CHECK_S)), self._on_idle_timeout)
             t.daemon = True
             self._idle_timer = t
             t.start()
@@ -1121,13 +1138,48 @@ class DesktopEngine:
 
     def _on_idle_timeout(self) -> None:
         with self._lock:
-            if self._busy or self._proc is None or self._proc.poll() is not None:
+            proc = self._proc
+            if self._busy or proc is None or proc.poll() is not None:
                 return
-            elapsed = time.monotonic() - self._last_activity
-            if elapsed < self.idle_timeout_s - 0.01:
-                self._schedule_idle_close()
+            expired = time.monotonic() - self._last_activity >= self.idle_timeout_s - 0.01
+        if expired:
+            self._close_unused(proc, "MK v1 boşta kaldığı için kapatıldı.", only_idle=True)
+        elif self._memory_pressure():
+            self._close_unused(proc, "MK v1 bellek azaldığı için kapatıldı; sonraki görevde yeniden açılır.", only_idle=True)
+        else:
+            self._schedule_idle_close()
+
+    def _start_session_renewal(self) -> None:
+        """Görev bitti: aynı agy sürecinde temiz oturum açar. Sonraki görev bunun bitmesini bekler."""
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None:
                 return
-        self.close("MK v1 boşta kaldığı için kapatıldı.")
+            self._session_clean = False
+            self._renew_done.clear()
+            t = threading.Thread(target=self._renew_session, args=(proc,), name="yaver-motor-oturum", daemon=True)
+            self._renew_thread = t
+            t.start()
+
+    def _renew_session(self, proc: subprocess.Popen[bytes]) -> None:
+        if self._memory_pressure() and self._close_unused(
+            proc, "MK v1 bellek azaldığı için kapatıldı; sonraki görevde yeniden açılır.", only_idle=True
+        ):
+            return
+        if self._write_line({"yeni": 1}):
+            self._renew_done.wait(timeout=DESKTOP_ENGINE_RENEW_TIMEOUT_S)
+        with self._lock:
+            if self._proc is not proc or (self._session_clean and proc.poll() is None):
+                return
+        # Eski konuşmayla sürdürülmez: süreç kapanır, sonraki görev sıfırdan açar.
+        self._close_unused(proc, "MK v1 temiz oturum açamadığı için kapatıldı; sonraki görevde yeniden açılır.")
+
+    def _close_unused(self, proc: subprocess.Popen[bytes], reason: str, *, only_idle: bool = False) -> bool:
+        """Kullanıcı istemeden kapatır; bekleyen yeni görev bunu "durduruldu" saymaz."""
+        closed = self._close(reason, proc=proc, only_idle=only_idle)
+        if closed:
+            self._log("masaustu_motoru", reason)
+        return closed
 
     def _default_command(self, sock_path: str, model: str, log_dir: str, mode: str, approval_s: float) -> list[str]:
         return [
@@ -1149,6 +1201,8 @@ class DesktopEngine:
         ]
 
     def start(self, *, mode: str | None = None, socket_path: str | None = None, ready_timeout_s: float = DESKTOP_ENGINE_READY_TIMEOUT_S) -> None:
+        with self._close_lock:  # süren kapanış önce biter
+            pass
         with self._lock:
             if mode is not None:
                 self._mode = "tam" if str(mode).strip().lower() in ("tam", "root") else "oneri"
@@ -1157,7 +1211,11 @@ class DesktopEngine:
             if self._proc is not None and self._proc.poll() is None:
                 self._last_activity = time.monotonic()
                 return
+            if self._bridge is not None:  # kendiliğinden kapanan motorun agy süreci kalmasın
+                self._bridge.close()
+                self._bridge = None
             self._closed = False
+            self._session_clean = False
             self._ready.clear()
             self._last_error = ""
             ensure_owner_only_dir(self.log_dir)
@@ -1349,7 +1407,12 @@ class DesktopEngine:
                     except Exception:
                         pass
                 if data.get("hazir"):
+                    with self._lock:
+                        if self._proc is not proc:
+                            continue
+                        self._session_clean = True
                     self._ready.set()
+                    self._renew_done.set()
                 elif "adim" in data and isinstance(data["adim"], dict):
                     step = data["adim"]
                     raw_desc = str(step.get("satir") or step.get("ad") or "").strip()
@@ -1385,7 +1448,9 @@ class DesktopEngine:
                             "adim": list(self._current_steps),
                             "durduruldu": False,
                         }
+                    self._session_clean = False
                     self._ready.set()
+                    self._renew_done.set()
                     self._task_done.set()
 
     def run_task(
@@ -1426,12 +1491,16 @@ class DesktopEngine:
                 time.monotonic() - started,
                 error="busy",
             )
+        sent = False
         try:
             self._cancel_idle_timer()
             with self._lock:  # açılış sürerken de meşgul: "dur" ve ikinci görev bu arada kaybolmasın
                 self._busy = True
                 self._stop_requested = False
-            if not self.running:
+                renewal = self._renew_thread
+            if renewal is not None:  # önceki görevin oturumu yenilenmeden ya da süreci kapanmadan yeni görev gitmez
+                renewal.join()
+            if not self.running and not self._stop_requested:
                 try:
                     self.start(mode=mode, socket_path=socket_path)
                 except RuntimeError as exc:
@@ -1458,6 +1527,7 @@ class DesktopEngine:
             if not self._write_line({"gorev": gid, "metin": text}):
                 msg = self.last_error or "MK v1'e görev gönderilemedi (süreç kapalı)."
                 return EngineTaskResult(False, "hata", msg, time.monotonic() - started, error=msg)
+            sent = True
 
             finished = self._task_done.wait(timeout=max(0.5, float(timeout_s)))
             dur = round(time.monotonic() - started, 2)
@@ -1512,6 +1582,8 @@ class DesktopEngine:
             with self._lock:
                 self._busy = False
                 self._last_activity = time.monotonic()
+            if sent:
+                self._start_session_renewal()
             self._task_lock.release()
             self._schedule_idle_close()
 
@@ -1528,10 +1600,21 @@ class DesktopEngine:
 
     def close(self, reason: str = "") -> None:
         """Süreci ve model köprüsünü temiz şekilde kapatır."""
-        self._cancel_idle_timer()
+        self._close(reason)
+
+    def _close(self, reason: str, *, proc: subprocess.Popen[bytes] | None = None, only_idle: bool = False) -> bool:
+        """`proc` verilirse yalnız o süreç hâlâ geçerliyse kapatır."""
+        with self._close_lock:
+            return self._close_locked(reason, proc, only_idle)
+
+    def _close_locked(self, reason: str, expected: subprocess.Popen[bytes] | None, only_idle: bool) -> bool:
         with self._lock:
+            if expected is not None and (self._proc is not expected or (only_idle and self._busy)):
+                return False
+            self._cancel_idle_timer()
             self._closed = True
-            self._stop_requested = True
+            if expected is None:
+                self._stop_requested = True
             proc = self._proc
             bridge = self._bridge
             self._proc = None
@@ -1569,3 +1652,5 @@ class DesktopEngine:
             bridge.close()
         self._ready.set()
         self._task_done.set()
+        self._renew_done.set()
+        return True

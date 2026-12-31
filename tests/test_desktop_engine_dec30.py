@@ -52,6 +52,9 @@ for line in sys.stdin:
     d = json.loads(line)
     if d.get("kapat"):
         break
+    if d.get("yeni"):
+        send({"hazir": True})
+        continue
     if d.get("dur"):
         send({"sonuc": {"durum": "yarım", "yanit": "Görev durduruldu.", "adim": ["duruldu"], "kanit": "", "durduruldu": True}})
         continue
@@ -147,6 +150,7 @@ class DesktopEngineTests(unittest.TestCase):
             command_builder=cmd_builder,
             can_start_agy=can_start_agy,
             quota_ledger=quota_ledger,
+            memory_pressure=lambda: False,
             audit_log=lambda c, m: self.audit_events.append((c, m)),
         )
 
