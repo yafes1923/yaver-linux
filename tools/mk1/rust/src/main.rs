@@ -39,13 +39,13 @@ impl Cekirdek {
         Ok(g)
     }
     /// Klavye ve fare yalnız izin verilen pencere öndeyken.
-    /// Enter'dan hemen önce: klavye odağı, kararın verildiği ögede mi.
+    /// Tuştan hemen önce: klavye odağı, kararın verildiği ögede mi.
     fn odakta(&self, q: &Value) -> Result<(), String> {
         let Some(l) = q["odakta"].as_array() else { return Ok(()) };
         let y = |i: usize| l.get(i).and_then(|x| x.as_str()).unwrap_or("");
         match self.a.tek(y(0), y(1)) {
             Some(d) if d.durum & (1 << 12) != 0 => Ok(()),
-            _ => Err("değişti: klavye odağı başka bir ögeye geçti, Enter'a basılmadı".into()),
+            _ => Err("değişti: klavye odağı başka bir ögeye geçti, tuşa basılmadı".into()),
         }
     }
     fn onde(&self, q: &Value) -> Result<(), String> {
@@ -177,15 +177,17 @@ impl Cekirdek {
                 // web'de aradaki satır sonları Shift+Enter; en sondaki gerçek Enter'dır
                 let govde = harf.iter().rposition(|&c| c != '\n').map_or(0, |i| i + 1);
                 let parcalar = harf[..govde].chunks(if q["ayri"] == true { 8 } else { 24 }).map(|p| (p, q["yumusak"] == true)).chain(harf[govde..].chunks(1).map(|p| (p, false)));
-                for (i, (p, yumusak)) in parcalar.enumerate() {
-                    if i > 0 && let Err(e) = self.onde(q) {
-                        return Err(format!("yazı yarıda kaldı ({} harf yazıldı): {}", i * if q["ayri"] == true { 8 } else { 24 }, e.replace("öndeki pencere", "pencere")));
+                let mut yazilan = 0;
+                for (p, yumusak) in parcalar {
+                    if yazilan > 0 {
+                        self.onde(q).map_err(|e| yarida(yazilan, e))?;
                     }
-                    let p: String = p.iter().collect();
-                    if p == "\n" && !yumusak {
-                        self.odakta(q)?;
+                    let m: String = p.iter().collect();
+                    if m == "\n" && !yumusak {
+                        self.odakta(q).map_err(|e| yarida(yazilan, e))?;
                     }
-                    if q["ayri"] == true { self.giris()?.yaz_ayri(&p, yumusak)? } else { self.giris()?.yaz(&p, yumusak)? }
+                    self.giris().and_then(|g| if q["ayri"] == true { g.yaz_ayri(&m, yumusak) } else { g.yaz(&m, yumusak) }).map_err(|e| yarida(yazilan, e))?;
+                    yazilan += p.len();
                 }
                 json!(true)
             }
@@ -203,6 +205,15 @@ impl Cekirdek {
             x => return Err(format!("bilinmeyen iş: {x}")),
         })
     }
+}
+
+/// Harflerin bir bölümü gittiyse iletide söylenir: model "hiçbir şey yazılmadı" sanıp baştan yazmasın. "öndeki pencere" sözü işi kendiliğinden yineletir, çıkarılır.
+fn yarida(yazilan: usize, e: String) -> String {
+    if yazilan == 0 { e } else { format!("yazı yarıda kaldı ({yazilan} harf yazıldı): {}", e.replace("öndeki pencere", "pencere")) }
+}
+/// Bağlantı hatası, "yarım" ya da "yarıda kaldı" iletisinin içinde de tanınır.
+fn hat_bozuk(e: &str) -> bool {
+    ["Wayland", "KWin yanıt"].iter().any(|h| e.starts_with(h) || e.contains(&format!("({h}")) || e.contains(&format!("yazıldı): {h}")))
 }
 
 fn main() {
@@ -234,7 +245,7 @@ fn main() {
                 c.son_basis = None;
                 let r = c.yap(&q);
                 basis = c.son_basis;
-                if r.as_ref().is_err_and(|e| e.starts_with("Wayland") || e.starts_with("KWin yanıt") || e.contains("(Wayland") || e.contains("(KWin yanıt")) {
+                if r.as_ref().is_err_and(|e| hat_bozuk(e)) {
                     c.g = None; // bozuk bağlantı tutulmaz
                 }
                 r
@@ -254,5 +265,22 @@ fn main() {
     }
     if let Some(c) = c {
         c.p.kapat();
+    }
+}
+
+#[cfg(test)]
+mod sinama {
+    use super::{hat_bozuk, yarida};
+    #[test]
+    fn yarida_kalan_yazi_bildirilir_ve_yinelenmez() {
+        assert_eq!(yarida(0, "değişti: öndeki pencere x".into()), "değişti: öndeki pencere x");
+        let e = yarida(25, "değişti: öndeki pencere izin verilen pencere değil".into());
+        assert!(e.starts_with("yazı yarıda kaldı (25 harf yazıldı): değişti") && !e.contains("öndeki pencere"));
+    }
+    #[test]
+    fn kopan_hat_sarilmis_iletide_de_taninir() {
+        assert!(hat_bozuk("Wayland koptu") && hat_bozuk("KWin yanıt vermedi") && hat_bozuk("yarım: 1 basış gitti (Wayland koptu)"));
+        assert!(hat_bozuk(&yarida(24, "Wayland koptu".into())) && hat_bozuk(&yarida(24, "KWin yanıt vermedi".into())));
+        assert!(!hat_bozuk(&yarida(24, "değişti: klavye odağı".into())) && !hat_bozuk("öge artık \"Wayland\""));
     }
 }

@@ -981,14 +981,14 @@ class Muhafiz:
         self._bosalt(o, h)
         self.yenilenen.discard(o.pencere["id"])
         if (o.metin or "").strip("\ufffc\n") or onceden:
-            self._yap("tus", pencere=h, tus=["ctrl", "a"])
+            self._yap("tus", pencere=h, tus=["ctrl", "a"], odakta=[o.b, o.p])
             if not self._odakli(o, 0):
                 raise Hata("değişti: odak alandan çıktı, yazılmadı")
         self.tumu = None
         if self._yazilacak(o, metin.strip("\n"), sil=True, bastan=True):
             self._yazdir(h, metin, o.web)
         elif metin:
-            self._yap("tus", pencere=h, tus=["end"])  # seçim kalkar
+            self._yap("tus", pencere=h, tus=["end"], odakta=[o.b, o.p])  # seçim kalkar
         if metin.strip("\n") and not o.pencere.get("kipli"):
             self.yazilan_pencere.add(o.pencere["id"])
         return True
@@ -1039,10 +1039,10 @@ class Muhafiz:
         if not o.web and not y["okunmaz"] and not self._bekle(a, time.monotonic() + 1.5):
             if not self.c.sor("metin", b=o.b, p=o.p):  # boş görünüyor: boşaldığı mı, daha yazılmadığı mı bilinemez
                 raise Hata("önceki yazılan alanda henüz görünmüyor, program yavaş; biraz bekleyip yeniden dene")
-            self._yap("tus", pencere=h, tus=["ctrl", "a"])
+            self._yap("tus", pencere=h, tus=["ctrl", "a"], odakta=[o.b, o.p])
             if not self._odakli(o, 0):
                 raise Hata("değişti: odak alandan çıktı, yazılmadı")
-            self._yap("tus", pencere=h, tus=["delete"])
+            self._yap("tus", pencere=h, tus=["delete"], odakta=[o.b, o.p])
             son = time.monotonic() + 1.5
             while self.c.sor("metin", b=o.b, p=o.p) != "":
                 if time.monotonic() > son:

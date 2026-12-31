@@ -43,9 +43,11 @@ pub struct Agac {
     pidler: HashMap<String, u32>,
 }
 
-/// Qt 6.8, adında bağlantı işareti olan etikete çocuk sorulunca çöküyor; bu düğümlerin içine hiç girilmez.
-fn dokunma(rol: u32, ad: &str) -> bool {
-    matches!(rol, 29 | 83 | 88 | 116) && ad.contains("<a ")
+/// Qt 6.8, içinde bağlantı olan yazıya çocuk sorulunca çöküyor (childCount -> getLinks). Ad düz yazıya çevrilmiş olabilir, yani
+/// bağlantı adda görünmeyebilir: yerel programlarda etiket, başlık ve düz yazının içine hiç girilmez. Web'de bağlantılar bu ögelerin
+/// içindedir; orada yalnız adında bağlantı işareti olan atlanır.
+fn dokunma(rol: u32, ad: &str, web: bool) -> bool {
+    (!web && matches!(rol, 29 | 83 | 116)) || (matches!(rol, 29 | 83 | 88 | 116) && ad.contains("<a "))
 }
 fn gorunur(d: &Dugum) -> bool {
     d.durum & durum::GORUNUR != 0 || (d.web && d.durum & durum::VAR != 0)
@@ -136,7 +138,7 @@ impl Agac {
                 let d = &l[i];
                 // görünen web belgesinin içinde ekranın altında kalanlar da okunur; arkadaki sekmenin belgesi görünür değildir, içine girilmez
                 let gor = d.durum & durum::GORUNUR != 0 || (d.web && d.rol != 82 && d.rol != 95 && d.durum & durum::VAR != 0) || (menu && matches!(d.rol, 33 | 34 | 35 | 41));
-                gor && (!yaprak(d.rol) || (d.durum & durum::ACILIR != 0 && d.rol == 43)) && !dokunma(d.rol, &d.ad) && (d.rol != ETIKET || d.derin < 1)
+                gor && (!yaprak(d.rol) || (d.durum & durum::ACILIR != 0 && d.rol == 43)) && !dokunma(d.rol, &d.ad, d.web) && (d.rol != ETIKET || d.derin < 1)
             }).collect();
             let c = self.cocuk(&gir.iter().map(|&i| (l[i].b.as_str(), l[i].p.as_str())).collect::<Vec<_>>(), kalan());
             if iz {
@@ -206,4 +208,27 @@ impl Agac {
 
 pub fn json_yap(l: &[Dugum]) -> Value {
     l.iter().map(|d| json!([d.b, d.p, d.rol, d.durum, d.ad, d.kutu, if d.ust == usize::MAX { -1 } else { d.ust as i64 }, d.derin, d.metin, d.ipucu, d.web])).collect()
+}
+
+#[cfg(test)]
+mod sinama {
+    use super::dokunma;
+    #[test]
+    fn yerel_yazinin_icine_girilmez() {
+        for rol in [29, 83, 116] {
+            assert!(dokunma(rol, "Bağlantısı adında görünmeyen başlık", false));
+        }
+        assert!(dokunma(88, "<a href=x>y</a>", false));
+        for rol in [88, 43, 32, 23, 61, 39] {
+            assert!(!dokunma(rol, "Belgeler", false));
+        }
+    }
+    #[test]
+    fn web_davranisi_degismez() {
+        for rol in [29, 83, 88, 116] {
+            assert!(!dokunma(rol, "Başlık", true));
+            assert!(!dokunma(rol, "href= özniteliği nedir", true));
+            assert!(dokunma(rol, "<a href=x>y</a>", true));
+        }
+    }
 }

@@ -4,6 +4,10 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 
 ## [Yayınlanmadı]
 
+### Güvenlik ve Düzeltmeler
+- **MK v1, yazarken odak denetimi:** Bir alan doldurulurken seçme ve silme tuşlarından hemen önce odağın hâlâ o alanda olduğu denetlenir. Yazı yarıda kalırsa kaç harfin yazıldığı bildirilir.
+- **MK v1, Qt çökme önlemi:** Yerel programlarda etiket, başlık ve düz yazıların içi sorulmaz; Qt 6.8 bağlantılı yazılarda bu soruda çökebiliyor. Web sayfalarının okunması değişmedi.
+
 ## [0.4.0] - 2026-12-31
 
 ### Yenilikler
