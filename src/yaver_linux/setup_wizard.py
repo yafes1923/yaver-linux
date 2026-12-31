@@ -1790,6 +1790,9 @@ class SetupWizardBridge(QObject):
             and item["installable"]
             and not item["requiresPolkit"]
         ]
+        # Yalıtım paketleri (bwrap, xdg-dbus-proxy) zorunlu: parola sistemin kendi penceresinde istenir.
+        targets += [{**item, "actionType": "system_package"} for item in catalog
+                    if item["id"] == "sandbox" and item.get("systemInstall")]
         if not targets:
             self._state["lastNotice"] = "Eksik kullanıcı alanı önerilen bileşen yok."
             self._state["lastError"] = ""

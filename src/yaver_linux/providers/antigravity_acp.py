@@ -408,6 +408,12 @@ class AntigravityAcpProvider(ChatProvider):
                 # The CLI keeps its login in the Secret Service. Only that is reachable: over the whole bus, code in here
                 # could ask systemd to run something outside.
                 from .secret_bus import SECRET_BUS
+                if not SECRET_BUS._program():
+                    from ..system_packages import shown_command
+                    command = shown_command("sandbox")
+                    raise RuntimeError(
+                        "Google girişi için gereken “xdg-dbus-proxy” paketi kurulu değil; Antigravity başlatılmadı. "
+                        + (f"Kurmak için: {command}" if command else "Paketi dağıtımınızın yazılım merkezinden kurun."))
                 if door := SECRET_BUS.socket():
                     cmd.extend(["--ro-bind", str(door), f"/run/user/{os.getuid()}/bus"])
             gemini_dir = (isolated or home) / ".gemini"
@@ -526,7 +532,12 @@ class AntigravityAcpProvider(ChatProvider):
         self.buffer = b""
         self.statusChanged.emit("Antigravity ACP (Gemini) başlatılıyor…")
         self.startup_timer.start()
-        program, args = self._build_launch_command(binary, self._workdir.name)
+        try:
+            program, args = self._build_launch_command(binary, self._workdir.name)
+        except RuntimeError as exc:
+            self.startup_timer.stop()
+            self._abort(str(exc))
+            return
         self.process.start(program, args)
 
     @property

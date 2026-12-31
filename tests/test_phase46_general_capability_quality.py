@@ -308,6 +308,10 @@ class Phase46GeneralCapabilityTests(unittest.TestCase):
                 ctrl.close()
 
     def test_10_acp_bubblewrap_isolation_and_ai_benchmarks_exact_names(self):
+        from unittest import mock as _mock
+        proxy = _mock.patch("yaver_linux.providers.secret_bus.SecretBus._program", return_value="/yok/xdg-dbus-proxy")
+        proxy.start()
+        self.addCleanup(proxy.stop)
         import shutil
         from yaver_linux.providers.antigravity_acp import AntigravityAcpProvider
         from yaver_linux.agent.web_research import WebResearchToolService

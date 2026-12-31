@@ -300,6 +300,10 @@ class Phase47LifecycleAndSecurityTests(unittest.TestCase):
         self.assertEqual(page_calls, 1)
 
     def test_06_antigravity_acp_bubblewrap_isolation_and_mcp_auth_security(self) -> None:
+        from unittest import mock as _mock
+        proxy = _mock.patch("yaver_linux.providers.secret_bus.SecretBus._program", return_value="/yok/xdg-dbus-proxy")
+        proxy.start()
+        self.addCleanup(proxy.stop)
         # 1. Verify AntigravityAcpProvider status & quota honesty
         prov = AntigravityAcpProvider()
         self.assertEqual(prov._scrubbed_env().value("OPENAI_API_KEY", ""), "")

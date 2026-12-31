@@ -20,6 +20,9 @@ HIDDEN = (".ssh/id", ".gnupg/k", ".aws/credentials", ".config/gh/hosts.yml", ".c
 @unittest.skipUnless(shutil.which("bwrap"), "bwrap yok")
 class AcpSandboxHomeTests(unittest.TestCase):
     def setUp(self):
+        proxy = mock.patch("yaver_linux.providers.secret_bus.SecretBus._program", return_value="/yok/xdg-dbus-proxy")
+        proxy.start()
+        self.addCleanup(proxy.stop)
         # Under $HOME, not /tmp: the sandbox replaces /tmp anyway and would hide a leak.
         base = Path.home() / ".cache"
         base.mkdir(exist_ok=True)
@@ -91,6 +94,7 @@ class AcpSandboxHomeTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").startswith("unix:") and shutil.which("busctl"), "oturum veri yolu yok")
     def test_only_the_login_store_is_reachable_on_the_bus(self):
         from yaver_linux.providers.secret_bus import SECRET_BUS
+        mock.patch.stopall()
         self.addCleanup(SECRET_BUS.close)
         if SECRET_BUS.socket() is None:
             self.skipTest("xdg-dbus-proxy yok")
