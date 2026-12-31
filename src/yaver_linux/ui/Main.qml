@@ -14,6 +14,8 @@ ApplicationWindow {
     onClosing: function(close) {
         if (backend.closeToTray && backend.hideWindowToTray())
             close.accepted = false
+        else
+            backend.quitFromWindow()
     }
     title: "Yaver Linux"
     color: theme.background

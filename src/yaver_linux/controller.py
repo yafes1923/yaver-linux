@@ -1341,6 +1341,11 @@ class Controller(QObject):
                 if self._deferred_typed_command is None:
                     self._turn_fallback_active = False
 
+    @Slot()
+    def quitFromWindow(self):
+        # Durum küresi ayrı bir pencere olduğu için Qt "son pencere kapandı" saymaz; X açıkça çıkar.
+        QTimer.singleShot(0, lambda: QCoreApplication.exit(0))
+
     @Slot(result=bool)
     def hideWindowToTray(self):
         if self._desktop_window is None or not self.tray_indicator.native_available:
