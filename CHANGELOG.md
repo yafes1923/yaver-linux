@@ -2,16 +2,12 @@
 
 Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [Semantik Sürümleme (`vX.Y.Z`)](https://semver.org/lang/tr/) kurallarını izler.
 
-## [Yayınlanmadı]
+## [0.4.1] - 2026-12-31
 
 ### Güvenlik ve Düzeltmeler
-- **MK v1, yazarken odak denetimi:** Bir alan doldurulurken seçme ve silme tuşlarından hemen önce odağın hâlâ o alanda olduğu denetlenir. Yazı yarıda kalırsa kaç harfin yazıldığı bildirilir.
-- **Google girişi:** `agy` 1.6.7 anahtarlıktaki giriş kaydının adını değiştirdi; Yaver artık eski ve yeni adı tanır. Anahtarlıktaki başka kayıtlar kapalı kalır.
-- **MK v1 başlamıyordu:** Açık ama boşta duran sohbet bağlantısı artık "meşgul" sayılmaz; masaüstü görevi başlar.
-- **MK v1, temiz oturum:** Her görevden sonra aynı `agy` sürecinde yeni oturum açılır; önceki görevin metni ve ekranı sonrakine geçmez. Oturum yenilenemezse MK v1 kapanır ve sonraki görevde temiz açılır.
-- **MK v1, sıcak bekleme:** Boşta kapanma süresi 2 dakikadan 10 dakikaya çıktı. Bellek azalırsa MK v1 beklemeden kapanır.
-- **MK v1, başlama süresi:** `agy` yavaş açıldığında görev 15 yerine 30 saniyeye kadar bekler.
-- **MK v1, Qt çökme önlemi:** Yerel programlarda etiket, başlık ve düz yazıların içi sorulmaz; Qt 6.8 bağlantılı yazılarda bu soruda çökebiliyor. Web sayfalarının okunması değişmedi.
+- **MK v1 başlamıyordu (çıkış kodu 1):** KWin betik numarası çakışınca “KWin pencere listesini vermedi” hatası oluyordu; yanıtsız betik artık yeni adla yeniden yüklenir.
+- **Pencereyi kapatma:** “Sistem tepsisine al” kapalıyken X uygulamayı tamamen sonlandırır.
+- **Google girişi:** `xdg-dbus-proxy` eksikse `agy` başlatılmaz ve kurulum komutu gösterilir; önerilen kurulum paketi kurar.
 
 ## [0.4.0] - 2026-12-31
 
@@ -31,6 +27,15 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - MK v1 için hazırlanan R4 iyileştirmeleri doğrulama ve canlı masaüstü kabul testleri tamamlanmadığı için bu sürümde ayrı `r4-dogrulama-20261231` dalında tutulmaktadır (`0.4.0` içinde `0.3.0` tabanlı MK v1 ikilisi korunur).
 - Canlı KDE Plasma Wayland masaüstü kabul testleri, ana CachyOS/AMD bilgisayardaki gerçek mikrofon/hoparlör ses testleri ve API anahtarlı canlı Tavily/Serper doğrulaması henüz yapılmamıştır.
 - 0.3.0 kurulumundan 0.4.0'a ilk uygulama içi güncellemede hazır Rust/MK v1 ikilileri (`src/yaver_linux/_native/` ve `tools/mk1/ikili/`) taşınır; `rust/` kaynak ağacı 0.3.0 güncelleyicisinin yönetim listesinde yer almadığı için bir sonraki güncellemede eklenir (çalışma zamanını etkilemez).
+
+### Güvenlik ve Düzeltmeler
+- **MK v1, yazarken odak denetimi:** Bir alan doldurulurken seçme ve silme tuşlarından hemen önce odağın hâlâ o alanda olduğu denetlenir. Yazı yarıda kalırsa kaç harfin yazıldığı bildirilir.
+- **Google girişi:** `agy` 1.6.7 anahtarlıktaki giriş kaydının adını değiştirdi; Yaver artık eski ve yeni adı tanır. Anahtarlıktaki başka kayıtlar kapalı kalır.
+- **MK v1 başlamıyordu:** Açık ama boşta duran sohbet bağlantısı artık "meşgul" sayılmaz; masaüstü görevi başlar.
+- **MK v1, temiz oturum:** Her görevden sonra aynı `agy` sürecinde yeni oturum açılır; önceki görevin metni ve ekranı sonrakine geçmez. Oturum yenilenemezse MK v1 kapanır ve sonraki görevde temiz açılır.
+- **MK v1, sıcak bekleme:** Boşta kapanma süresi 2 dakikadan 10 dakikaya çıktı. Bellek azalırsa MK v1 beklemeden kapanır.
+- **MK v1, başlama süresi:** `agy` yavaş açıldığında görev 15 yerine 30 saniyeye kadar bekler.
+- **MK v1, Qt çökme önlemi:** Yerel programlarda etiket, başlık ve düz yazıların içi sorulmaz; Qt 6.8 bağlantılı yazılarda bu soruda çökebiliyor. Web sayfalarının okunması değişmedi.
 
 ## [0.3.0] - 2026-12-30
 

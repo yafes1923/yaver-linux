@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "yaver-linux"
-version = "0.4.0"  # İlk kararlı sürümde tools/yaver_release_pipeline.py ile 1.0.0'a eşitlenecek
+version = "0.4.1"  # İlk kararlı sürümde tools/yaver_release_pipeline.py ile 1.0.0'a eşitlenecek
 license = "GPL-3.0-or-later"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 description = "Yaver Linux — Türkçe, yerel kontrol odaklı açık kaynak KDE masaüstü asistanı"

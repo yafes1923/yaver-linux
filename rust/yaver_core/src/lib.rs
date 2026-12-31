@@ -17,7 +17,7 @@ use std::ffi::CString;
 use std::os::raw::c_char;
 use std::slice;
 
-const VERSION_C: &[u8] = b"0.4.0-rust\0";
+const VERSION_C: &[u8] = b"0.4.1-rust\0";
 
 #[inline]
 pub(crate) fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
