@@ -8,7 +8,7 @@ function bilgi(w) {
 zaman.timeout.connect(function () {
     const a = workspace.activeWindow, l = [];
     for (const w of workspace.stackingOrder) if (!w.deleted && !w.desktopWindow && !(w.dock && w.hidden)) l.push(bilgi(w));
-    callDBus(AD, YOL, ARA, "Durum", JSON.stringify({ on: a ? String(a.internalId) : "", liste: l }));
+    callDBus(AD, YOL, ARA, "Durum", JSON.stringify({ kim: "@KIM@", on: a ? String(a.internalId) : "", liste: l }));
 });
 function degisti() { if (!zaman.active) zaman.start(); }  // sürekli değişen başlık bildirimi geciktiremez
 function bagla(w) {

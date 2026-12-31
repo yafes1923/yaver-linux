@@ -2,29 +2,41 @@
 use crate::dbus::{Deger, Ileti, Yolcu, s, soru};
 use serde_json::{Value, json};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const KWIN: &str = "org.kde.KWin";
+// KWin betik numarasını yüklü betik sayısından verir: aradan biri kaldırılmışsa yeni betik yaşayan başka birininkini
+// alır ve run() ona gider. Yanıtsız kopya yerinde bırakılır, sonraki kopya bir sonraki numarayı alır.
+const DENEME: usize = 6;
+const DENEME_MS: u64 = 700;
 #[derive(Default)]
 struct Ic {
     durum: Value,
     surum: u64,
     emir: Vec<String>,
     bekleyen: Option<Ileti>,
+    canli: String,       // yanıt veren betiğimizin adı
+    yuklu: Vec<String>,  // bu sürecin KWin'e yüklediği betikler
 }
 #[derive(Clone)]
 pub struct Pencereler {
     ic: Arc<(Mutex<Ic>, Condvar)>,
     yol: Yolcu,
-    ad: String,
     kwin: String,
 }
 
-fn yaz_betik(ad: &str, metin: &str) -> std::io::Result<std::path::PathBuf> {
-    let d = std::path::PathBuf::from(std::env::var("XDG_RUNTIME_DIR").map_err(std::io::Error::other)?).join(ad);
+const ON_AD: &str = "yaver-kontrol";
+
+fn klasor() -> std::io::Result<PathBuf> {
+    let d = PathBuf::from(std::env::var("XDG_RUNTIME_DIR").map_err(std::io::Error::other)?).join(ON_AD);
     let _ = std::fs::DirBuilder::new().mode(0o700).create(&d);
-    let p = d.join("pencere.js");
+    Ok(d)
+}
+
+fn yaz_betik(d: &Path, ad: &str, metin: &str) -> std::io::Result<PathBuf> {
+    let p = d.join(format!("{ad}.js"));
     let _ = std::fs::remove_file(&p);
     std::io::Write::write_all(&mut std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?, metin.as_bytes())?;
     Ok(p)
@@ -33,23 +45,67 @@ fn yaz_betik(ad: &str, metin: &str) -> std::io::Result<std::path::PathBuf> {
 impl Pencereler {
     pub fn baslat(yol: Yolcu, gelen: mpsc::Receiver<Ileti>) -> Result<Self, String> {
         let kwin = yol.sor(soru("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", vec![s(KWIN)]), 2000)?[0].yazi().to_string();
-        let ad = "yaver-kontrol".to_string(); // sabit ad: çöken önceki çekirdeğin betiği kalmaz
-        let p = Pencereler { ic: Arc::default(), yol: yol.clone(), ad: ad.clone(), kwin: kwin.clone() };
-        p.kapat();
+        let p = Pencereler { ic: Arc::default(), yol: yol.clone(), kwin: kwin.clone() };
+        let d = klasor().map_err(|e| format!("betik: {e}"))?;
+        p.yetimleri_kaldir(&d);
         let q = p.clone();
         std::thread::Builder::new().name("pencere".into()).stack_size(256 << 10).spawn(move || q.dinle(gelen, &kwin)).map_err(|e| e.to_string())?;
-        let betik = yaz_betik(&ad, &include_str!("pencere.js").replace("@AD@", &yol.ad)).map_err(|e| format!("betik: {e}"))?;
-        let r = (|| {
-            let no = yol.sor(soru(KWIN, "/Scripting", "org.kde.kwin.Scripting", "loadScript", vec![s(&betik.to_string_lossy()), s(&ad)]), 3000)?[0].sayi();
-            yol.sor(soru(KWIN, &format!("/Scripting/Script{no}"), "org.kde.kwin.Script", "run", vec![]), 3000)
-        })();
-        if let Err(e) = r {
-            p.kapat();
-            return Err(e);
+        for no in 0..DENEME {
+            let ad = format!("{ON_AD}-{}-{no}", std::process::id()); // süreç ve deneme başına ayrı: başkasınınkine dokunulmaz
+            if let Err(e) = p.yukle(&d, &ad) {
+                p.kapat();
+                return Err(e);
+            }
+            if p.bekle(0, DENEME_MS).0 > 0 {
+                let canli = p.ic.0.lock().unwrap().canli.clone();
+                p.kaldir(|a| a != canli);
+                return Ok(p);
+            }
         }
-        let var = p.bekle(0, 3000).0 > 0;
-        let _ = std::fs::remove_dir_all(betik.parent().unwrap());
-        if var { Ok(p) } else { p.kapat(); Err("KWin pencere listesini vermedi".into()) }
+        p.kapat();
+        Err("KWin pencere listesini vermedi".into())
+    }
+    fn yukle(&self, d: &Path, ad: &str) -> Result<(), String> {
+        let metin = include_str!("pencere.js").replace("@AD@", &self.yol.ad).replace("@KIM@", ad);
+        let betik = yaz_betik(d, ad, &metin).map_err(|e| format!("betik: {e}"))?;
+        (|| {
+            let no = self.yol.sor(soru(KWIN, "/Scripting", "org.kde.kwin.Scripting", "loadScript", vec![s(&betik.to_string_lossy()), s(ad)]), 3000)?.first().map_or(-1, |x| x.sayi() as i64 as i32);
+            if no < 0 {
+                return Err("KWin betiği yüklemedi".to_string());
+            }
+            self.ic.0.lock().unwrap().yuklu.push(ad.to_string());
+            let _ = std::fs::write(d.join(ad), ""); // süreç ölürse sonraki çekirdek bu adı kaldırır
+            self.yol.sor(soru(KWIN, &format!("/Scripting/Script{no}"), "org.kde.kwin.Script", "run", vec![]), 3000).map(|_| ())
+        })()
+    }
+    fn kaldir(&self, hangisi: impl Fn(&str) -> bool) {
+        let adlar: Vec<String> = {
+            let mut i = self.ic.0.lock().unwrap();
+            let (gider, kalir) = std::mem::take(&mut i.yuklu).into_iter().partition(|a| hangisi(a));
+            i.yuklu = kalir;
+            gider
+        };
+        for ad in adlar {
+            self.betik_kaldir(&ad);
+        }
+    }
+    fn betik_kaldir(&self, ad: &str) {
+        let _ = self.yol.sor(soru(KWIN, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", vec![s(ad)]), 1000);
+        if let Ok(d) = klasor() {
+            let _ = std::fs::remove_file(d.join(ad));
+            let _ = std::fs::remove_file(d.join(format!("{ad}.js")));
+        }
+    }
+    /// Ölmüş çekirdeklerin betikleri; yaşayan süreçlerinkine dokunulmaz.
+    fn yetimleri_kaldir(&self, d: &Path) {
+        self.betik_kaldir(ON_AD); // eski sürümlerin sabit adlı betiği
+        for f in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let ad = f.file_name().to_string_lossy().trim_end_matches(".js").to_string();
+            let pid = ad.strip_prefix(ON_AD).and_then(|k| k.split('-').nth(1)).and_then(|k| k.parse::<u32>().ok());
+            if pid.is_some_and(|p| !Path::new(&format!("/proc/{p}")).exists()) {
+                self.betik_kaldir(&ad);
+            }
+        }
     }
     fn dinle(&self, gelen: mpsc::Receiver<Ileti>, kwin: &str) {
         let mut son = Instant::now();
@@ -60,7 +116,10 @@ impl Pencereler {
                 // yalnız KWin'in kendisinden gelen kabul edilir
                 Ok(m) if m.tur == 1 && m.gonderen == kwin && m.arayuz == "yk.Pencere" => match m.uye.as_str() {
                     "Durum" => {
-                        if let Ok(v) = serde_json::from_str(m.govde.first().map(|d| d.yazi()).unwrap_or("")) {
+                        if let Ok(mut v) = serde_json::from_str::<Value>(m.govde.first().map(|d| d.yazi()).unwrap_or("")) {
+                            if let Some(Value::String(kim)) = v.as_object_mut().and_then(|o| o.remove("kim")) {
+                                ic.canli = kim;
+                            }
                             if ic.durum != v {
                                 ic.durum = v;
                                 ic.surum += 1;
@@ -134,6 +193,6 @@ impl Pencereler {
         self.yol.sor(soru("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner", vec![s(KWIN)]), 800).map(|r| r.first().is_none_or(|x| x.yazi() != self.kwin)).unwrap_or(true)
     }
     pub fn kapat(&self) {
-        let _ = self.yol.sor(soru(KWIN, "/Scripting", "org.kde.kwin.Scripting", "unloadScript", vec![s(&self.ad)]), 1000);
+        self.kaldir(|_| true);
     }
 }
