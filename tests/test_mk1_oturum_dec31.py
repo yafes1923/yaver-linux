@@ -180,6 +180,48 @@ class OturumTests(unittest.TestCase):
     def test_idle_limit_is_ten_minutes(self):
         self.assertEqual(D.DESKTOP_ENGINE_IDLE_TIMEOUT_S, 600.0)
 
+    def test_prewarm_guards_and_reuses_single_process(self):
+        e = self.motor()
+        e.set_mode("oneri")
+        self.assertFalse(e.prewarm())
+        self.assertEqual(self.iz("acildi"), [])
+
+        e.set_mode("tam")
+        self.assertFalse(e.prewarm())  # izin kapalıyken başlamaz
+        self.assertEqual(self.iz("acildi"), [])
+
+        with mock.patch.object(e, "permission_enabled", return_value=True), mock.patch.object(e, "binary_ready", return_value=True):
+            self.baski = True
+            self.assertFalse(e.prewarm())
+            self.assertEqual(self.iz("acildi"), [])
+            self.baski = False
+
+            e._can_start_agy = lambda: (False, "meşgul")
+            self.assertFalse(e.prewarm())
+            self.assertEqual(self.iz("acildi"), [])
+            e._can_start_agy = None
+
+            self.assertTrue(e.prewarm())
+            self.assertEqual(len(self.iz("acildi")), 1)
+            # İkinci prewarm aynı süreci yeniden kullanır; yeni süreç açmaz.
+            self.assertTrue(e.prewarm())
+            self.assertEqual(len(self.iz("acildi")), 1)
+            self.assertTrue(self.gorev(e, "ilk").ok)
+            self.assertEqual(len(self.iz("acildi")), 1)
+
+    def test_release_if_idle_protects_busy_engine(self):
+        e = self.motor()
+        with mock.patch.object(e, "permission_enabled", return_value=True), mock.patch.object(e, "binary_ready", return_value=True):
+            self.assertTrue(e.prewarm())
+        with e._lock:
+            e._busy = True
+        self.assertFalse(e.release_if_idle())
+        self.assertTrue(e.running)
+        with e._lock:
+            e._busy = False
+        self.assertTrue(e.release_if_idle())
+        self.bekle(lambda: not e.running)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -930,6 +930,7 @@ class DesktopEngine:
         self._memory_pressure = memory_pressure or _system_memory_pressure
 
         self._lock = threading.RLock()
+        self._start_lock = threading.Lock()  # prewarm ve run_task aynı anda ikinci agy açamasın (en dış kilit)
         self._close_lock = threading.RLock()  # yeni açılış, süren kapanışın bitmesini bekler; ikinci agy açılmaz
         self._renew_thread: threading.Thread | None = None
         self._renew_done = threading.Event()
@@ -1200,7 +1201,47 @@ class DesktopEngine:
             str(approval_s),
         ]
 
+    def prewarm(self) -> bool:
+        """Tam Yetki modunda ve bellek baskısı yokken tek MK v1 + agy sürecini arka planda hazırlar.
+
+        İkinci bir agy açmaz: mevcut süreç açıksa, meşgulse, ana sohbet agy'si çalışıyorsa veya
+        bellek baskısı varsa hiçbir şey başlatmadan False döner.
+        """
+        with self._lock:
+            if self._proc is not None and self._proc.poll() is None:
+                return True
+            if (
+                self._mode != "tam"
+                or self._busy
+                or not self.permission_enabled()
+                or not self.binary_ready()
+            ):
+                return False
+        if self._memory_pressure():
+            return False
+        if self._can_start_agy is not None:
+            ok, _reason = self._can_start_agy()
+            if not ok:
+                return False
+        try:
+            self.start(mode="tam")
+            return self.running
+        except RuntimeError:
+            return False
+
+    def release_if_idle(self, reason: str = "") -> bool:
+        """Ana sohbet agy istediğinde yalnız boştaki MK v1'i kapatır; aktif görev kesilmez."""
+        with self._lock:
+            proc = self._proc
+            if self._busy or proc is None or proc.poll() is not None:
+                return False
+        return self._close_unused(proc, reason or "Ana sohbet agy istediği için MK v1 serbest bırakıldı.", only_idle=True)
+
     def start(self, *, mode: str | None = None, socket_path: str | None = None, ready_timeout_s: float = DESKTOP_ENGINE_READY_TIMEOUT_S) -> None:
+        with self._start_lock:
+            self._start_locked(mode=mode, socket_path=socket_path, ready_timeout_s=ready_timeout_s)
+
+    def _start_locked(self, *, mode: str | None = None, socket_path: str | None = None, ready_timeout_s: float = DESKTOP_ENGINE_READY_TIMEOUT_S) -> None:
         with self._close_lock:  # süren kapanış önce biter
             pass
         with self._lock:

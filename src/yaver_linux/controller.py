@@ -4232,6 +4232,8 @@ class Controller(QObject):
                                    if m.get('role') == 'assistant'), '') if _is_followup_scope else '',
                     is_followup=_is_followup_scope,
                 )
+            if self._chat_provider == 'antigravity_acp':
+                self._release_idle_desktop_engine()
             self._native_turn_id = self._turn_id
             if self._runtime.start_turn(req):
                 _seed_fm = getattr(self, '_pending_seed_failed_methods', None)
@@ -4251,6 +4253,8 @@ class Controller(QObject):
         # Compatibility path for providers without native tools.
         self._turn_reader = reader
         self._mark_told(reader)
+        if self._chat_provider == 'antigravity_acp':
+            self._release_idle_desktop_engine()
         if image_urls:
             self.provider.send(mask_tokens(outgoing), self._model, image_urls=list(image_urls))
         else:
@@ -7789,6 +7793,8 @@ class Controller(QObject):
         self._desktop_tasks.mode_changed()
         if hasattr(self, '_desktop_engine'):
             self._desktop_engine.set_mode('tam' if mode is Mode.ROOT else 'oneri')
+            if mode is Mode.ROOT:
+                self._maybe_prewarm_desktop_engine()
         self.root_timeout.stop()
         self._record("güvenlik", f"Mod: {mode.value}. Sistem işlemleri ayrı onay ve sistem yetkilendirmesi gerektirir.")
         self.stateChanged.emit()
@@ -13568,6 +13574,24 @@ class Controller(QObject):
 
     # --- Masaüstü Motoru (tools/mk1/yk/surec.py) ---
 
+    def _release_idle_desktop_engine(self) -> None:
+        eng = getattr(self, '_desktop_engine', None)
+        if eng is not None and eng.running and not eng.busy:
+            eng.release_if_idle('Ana sohbet agy istediği için MK v1 serbest bırakıldı.')
+
+    def _maybe_prewarm_desktop_engine(self) -> None:
+        if os.environ.get('YAVER_NO_DESKTOP_SIDE_EFFECTS') == '1':
+            return
+        app = QCoreApplication.instance()
+        if app is not None and hasattr(app, 'platformName') and app.platformName() == 'offscreen':
+            return
+        eng = getattr(self, '_desktop_engine', None)
+        if eng is None or eng.running or eng.busy or self._busy or self._mode is not Mode.ROOT:
+            return
+        if not (eng.permission_enabled() and eng.binary_ready()):
+            return
+        threading.Thread(target=eng.prewarm, name='yaver-motor-prewarm', daemon=True).start()
+
     def _can_start_motor_agy(self) -> tuple[bool, str]:
         # `stage` açık bağlantıda hep "server"dır, meşgullük bildirmez: yanıt sürüyorsa ya da bağlantı henüz kurulmadıysa beklenir.
         acp = getattr(self, 'acp_provider', None)
@@ -13620,6 +13644,8 @@ class Controller(QObject):
         eng.set_permission_enabled(bool(enabled))
         if enabled and not eng.binary_ready():
             eng.start_build_in_background()
+        elif enabled and self._mode is Mode.ROOT:
+            self._maybe_prewarm_desktop_engine()
         self.desktopEngineChanged.emit()
 
     @Slot()
