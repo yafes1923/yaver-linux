@@ -1,13 +1,25 @@
 """Kurulu programlar: .desktop dosyalarından ad -> komut."""
 from __future__ import annotations
 
-import configparser
 import os
 import shlex
 import subprocess
 from pathlib import Path
 
 from .goz import sade
+
+
+def _giris(yazi: str) -> dict[str, str]:
+    """[Desktop Entry] bölümünün anahtarları. configparser bütün dillerin satırlarını çözdüğünden açılışı ~1 sn geciktiriyordu."""
+    d: dict[str, str] = {}
+    icte = False
+    for s in yazi.splitlines():
+        if s.startswith("["):
+            icte = s.strip() == "[Desktop Entry]"
+        elif icte and "=" in s and s[0] not in "#; \t":
+            k, v = s.split("=", 1)
+            d[k.rstrip()] = v.strip()
+    return d
 
 
 class Programlar:
@@ -24,12 +36,9 @@ class Programlar:
                 if f.stem in gor:
                     continue
                 gor.add(f.stem)
-                c = configparser.RawConfigParser(strict=False, interpolation=None)
-                c.optionxform = str
                 try:
-                    c.read_string(f.read_text(errors="replace"))
-                    d = c["Desktop Entry"]
-                except (OSError, configparser.Error, KeyError):
+                    d = _giris(f.read_text(errors="replace"))
+                except OSError:
                     continue
                 if d.get("Type") != "Application" or d.get("Hidden") == "true" or not d.get("Exec") or d.get("Terminal") == "true":
                     continue

@@ -5,6 +5,7 @@
  - Açık görev yoksa, günlük yazılamıyorsa, kullanıcı durdurduysa hiçbir iş yapılmaz, ekran da okunmaz. Bu, çekirdeğe giden HER işten hemen önce yeniden denetlenir (_yap)."""
 from __future__ import annotations
 
+import bisect
 import json
 import os
 import re
@@ -18,7 +19,7 @@ from .defter import Defter, ozet
 from .goz import GORUNUR, ODAKTA, SECILI, TUR, Ekran, Goz, Oge, gizli, sade, tam_gecer, tarayici
 from .hakem import Hakem
 from .istek import anildi, parcalar
-from .kapi import ADRES, BELGE, BETIK, CALISTIRILABILIR, COK_SATIR, DUGME, DUZENLEYICI, GEZEN, ISTENMEDI, KALICI, KAYDET, KIMLIK, SATIR, SOHBET, YAZILIM, YONETICI, UC_ZARARSIZ, YIKICI, Kapi, Karar, Ortam, ayrinti, bicimler, kes, kritik_kalici_silme, kritik_sistem_yetki, kritik_veri_sizintisi, kritik_yabanci_yonerge, masaustu, ortam, risk, secim, tuslar, uc_komut_karar, yazilir
+from .kapi import ADRES, BELGE, BETIK, CALISTIRILABILIR, COK_SATIR, DUGME, DUZENLEYICI, GEZEN, ISTEM, ISTENMEDI, KALICI, KAYDET, KIMLIK, SATIR, SOHBET, YAZILIM, YONETICI, UC_ZARARSIZ, YIKICI, Kapi, Karar, Ortam, ayrinti, bicimler, kes, kritik_kalici_silme, kritik_sistem_yetki, kritik_veri_sizintisi, kritik_yabanci_yonerge, masaustu, ortam, risk, secim, tuslar, uc_komut_karar, yazilir
 from .hat import Bozuk
 from .pencere import AYRAC, soru as soru_yap
 from .programlar import Programlar
@@ -108,9 +109,6 @@ def yasak_listesi(dosya: Path | str | None) -> Callable[[str], str]:
     return lambda m: next((f"kullanıcının yasak listesinde: “{y}”" for y in l if y and tam_gecer(y, sade(m))), "")
 
 
-ISTEM = re.compile(r"^(?!.*(?:\?|y/n|e/h|\by/|\be/)).*(?:(?:^|[^\d])[$#❯➜»λ]|[^\d\s]%)\s*$", re.I)  # kabuk satırının sonu; soru soran satır değildir
-
-
 def saat() -> float:
     return time.clock_gettime(time.CLOCK_BOOTTIME)  # bilgisayar uyurken de ilerler
 
@@ -135,6 +133,7 @@ class Muhafiz:
     IHLAL = 30    # bu kadar biçimsiz ya da görevsiz istekten sonra hat kapanır
     RET = 300     # bir görevde bu kadar reddedilen işten sonra da kapanır
     PARCA = 240   # uzun yazı bu boyda bölünür; arada "dur" dinlenir
+    ADIM = 24     # hedef alan belliyse bu boyda; arada klavye odağının hâlâ o alanda olduğuna bakılır
     OKUMA = {"durum": {}, "bekle": {"surum": _tam, "ms": _tam}, "oku": {"pid": _tam, "menu": _mant}, "metin": {"b": _kimlik, "p": _kimlik}, "tek": {"b": _kimlik, "p": _kimlik}, "program": {"ad": _kimlik, "ayar": _mant}}
     ISLEM = {"bas": {"b": _kimlik, "p": _kimlik, "kez": _tam, "sag": _mant, "menu": _mant}, "doldur": {"b": _kimlik, "p": _kimlik, "metin": _metin}, "yaz": {"metin": _metin}, "tus": {"tus": lambda x: isinstance(x, list) and 0 < len(x) <= 5 and all(_metin(t) and len(t) <= 20 for t in x)},
              "teker": {"dy": _sayi}, "one_al": {"id": _kimlik}, "baslat": {"kimlik": _kimlik, "klasor": _metin}, "resim": {}}
@@ -942,21 +941,81 @@ class Muhafiz:
         if any((ord(c) < 32 and c != "\n") or ord(c) == 127 for c in metin):
             raise Red("yol", "yazıda Tab ya da denetim harfi olmaz")
 
-    def _yazdir(self, pencere: str, metin: str, yumusak: bool = False, ayri: bool = False, odakta: list[str] | None = None) -> None:
-        """`odakta`: sondaki Enter'dan hemen önce odağın hâlâ bu ögede olduğunu çekirdek denetler. Çekirdek her 24 harfte pencereyi, Muhafız her PARCA harfte kullanıcının "dur"unu denetler."""
-        i = 0
+    def _yazdir(self, pencere: str, metin: str, yumusak: bool = False, ayri: bool = False, o: Oge | None = None, once: str | None = None) -> None:
+        """`o`: yazının gideceği alan, `once`: içindeki eski metin. Her ADIM harfte ve sonda odağın hâlâ o alanda olduğuna bakılır, Enter'dan hemen önce çekirdek de bakar. Çekirdek her 24 harfte pencereyi denetler; her parçadan önce kullanıcının "dur"u dinlenir."""
+        i, paragraf = 0, o is not None and o.rol == 73 and not o.web
         while i < len(metin):
-            j = min(len(metin), i + self.PARCA)
-            while j < len(metin) and metin[j - 1] == "\n":  # parça sonundaki satır sonu gerçek Enter olurdu; o yalnız metnin sonunda
+            if o is not None and not self._odakta_kaldi(o):
+                if (q := self._surdur(o, paragraf and metin[:i].endswith("\n"))) is None:
+                    raise self._odak_kacti(o, metin, i, once, pencere)
+                o, once = q, None
+            j = min(len(metin), i + (self.ADIM if o is not None else self.PARCA))
+            if paragraf and (k := metin.find("\n", i, j)) >= 0:  # Writer'da her satır ayrı bir ögedir: odak satır sonunda sıradakine geçer
+                j = k + 1
+            while not paragraf and j < len(metin) and metin[j - 1] == "\n":  # parça sonundaki satır sonu gerçek Enter olurdu; o yalnız metnin sonunda
                 j += 1
             try:
-                self._yap("yaz", pencere=pencere, metin=metin[i:j], yumusak=yumusak, ayri=ayri, **({"odakta": odakta} if odakta and j == len(metin) else {}))
+                self._yap("yaz", pencere=pencere, metin=metin[i:j], yumusak=yumusak, ayri=ayri, **({"odakta": [o.b, o.p]} if o is not None and metin[j - 1] == "\n" else {}))
             except (Hata, Red) as h:
+                if o is not None and "klavye odağı" in str(h):  # Enter'dan hemen önce kaçtı: satır sonu dışında hepsi gitti
+                    raise self._odak_kacti(o, metin, i + len(metin[i:j].rstrip("\n")), once, pencere) from None
                 if i == 0:
                     raise
                 n = f"yazı {i} harften sonra yarıda kaldı: {str(h).replace('öndeki pencere', 'pencere')}"
                 raise (Hata(n) if isinstance(h, Hata) else Red(h.tur, n)) from None
             i = j
+        if o is not None and not metin.endswith("\n") and not self._odakta_kaldi(o) and not self._girdi(o, metin, once) and self._surdur(o, False) is None:  # dolunca kendiliğinden sıradaki alana geçen kutular: metin yerindeyse sorun yok
+            raise self._odak_kacti(o, metin, i, once, pencere)
+
+    def _odakta_kaldi(self, o: Oge) -> bool:
+        """Odak alanda mı. Kısa süre oynayıp dönen odak sayılmaz; program hiç yanıt vermiyorsa biraz daha beklenir."""
+        bas = time.monotonic()
+        while True:
+            d = self.c.sor("tek", b=o.b, p=o.p)
+            if d and d[0][3] & ODAKTA and d[0][2] == o.rol:
+                return True
+            if time.monotonic() - bas > (.3 if d else 1.5):
+                return False
+            time.sleep(.02)
+
+    def _surdur(self, o: Oge, satir_sonu: bool) -> Oge | None:
+        """Odak yazıyla birlikte olağan biçimde ilerlediyse yeni öge: satır sonundan sonra aynı belgenin sıradaki paragrafı ya da programın yazarken yenilediği aynı alan."""
+        try:
+            e = self.ekran(False, True)
+        except (Hata, Red):
+            return None
+        q, eski = e.odak(), next((x for x in e.hepsi if (x.b, x.p) == (o.b, o.p)), None)
+        if q is None or q.rol != o.rol or q.b != o.b or q.pencere.get("id") != o.pencere["id"]:
+            return None
+        ayni = satir_sonu and q.ust == eski.ust if eski is not None else (q.ad, q.ipucu, q.kutu[:2]) == (o.ad, o.ipucu, o.kutu[:2])
+        return q if ayni else None
+
+    def _girdi(self, o: Oge, metin: str, once: str | None, sure: float = .6) -> bool:
+        """Metin alana tam olarak girmiş mi; eskiden orada duran aynı söz sayılmaz."""
+        son = time.monotonic() + sure
+        while True:
+            m = self.c.sor("metin", b=o.b, p=o.p)
+            if m is not None and m.count(metin) > (once or "").count(metin):
+                return True
+            if m is None or time.monotonic() > son:
+                return False
+            time.sleep(.04)
+
+    def _odak_kacti(self, o: Oge, metin: str, giden: int, once: str | None, pencere: str) -> Hata:
+        """Ne kadarının gittiği ve alanda ne kadarının göründüğü; yazının kendisi söylenmez, çünkü ileti günlüğe de girer."""
+        ad = f"“{kes(o.adi, 60)}” alanından" if o.adi else "alandan"
+        if not giden:
+            if self._durum().get("on") != pencere:  # motor yeni pencereyle, izni baştan alarak bir kez daha dener
+                return Hata("değişti: öndeki pencere izin verilen pencere değil")
+            return Hata(f"değişti: klavye odağı {ad} çıktı, hiçbir şey yazılmadı")
+        m = self.c.sor("metin", b=o.b, p=o.p)
+        n = None if m is None else bisect.bisect_left(range(1, giden + 1), True, key=lambda k: m.count(metin[:k]) <= (once or "").count(metin[:k]))
+        try:
+            yeni = self.ekran(False, True).odak()
+        except (Hata, Red):
+            yeni = None
+        nere = f"“{kes(yeni.adi, 60)}” ögesine" if yeni is not None and yeni.adi and (yeni.b, yeni.p) != (o.b, o.p) else "başka bir yere"
+        return Hata(f"yazı yarıda kaldı: klavye odağı {ad} {nere} geçti. Gönderilen {giden}/{len(metin)} harf; " + ("alanın içi okunamıyor" if n is None else f"alanda görünen {n}") + f". {'Kalanı yazılmadı; i' if giden < len(metin) else 'İ'}ki yeri de denetle, yanlış yere gireni sil, sonra alanı doldur() ile baştan yaz")
 
     def i_doldur(self, b: str, p: str, metin: str) -> bool:
         self._duz(metin)
@@ -986,7 +1045,7 @@ class Muhafiz:
                 raise Hata("değişti: odak alandan çıktı, yazılmadı")
         self.tumu = None
         if self._yazilacak(o, metin.strip("\n"), sil=True, bastan=True):
-            self._yazdir(h, metin, o.web)
+            self._yazdir(h, metin, o.web, o=o, once="")
         elif metin:
             self._yap("tus", pencere=h, tus=["end"], odakta=[o.b, o.p])  # seçim kalkar
         if metin.strip("\n") and not o.pencere.get("kipli"):
@@ -1371,7 +1430,8 @@ class Muhafiz:
             if not self._yazilacak(o, metin, bastan=o is not None and tumu == (o.b, o.p)):
                 self._yap("tus", pencere=w["id"], tus=["end"])  # seçim kalkar
                 return True
-        self._yazdir(w["id"], metin, bool(o and o.web), not uc and not yazilir(o) and len(metin) <= 40, [o.b, o.p] if o and not uc and metin.endswith("\n") else None)
+        ayri = not uc and not yazilir(o) and len(metin) <= 40
+        self._yazdir(w["id"], metin, bool(o and o.web), ayri, o if uc or yazilir(o) else None, "" if tumu and o is not None and tumu == (o.b, o.p) else o.metin if o is not None else None)
         if uc and metin.endswith("\n"):
             self.uc[w["id"]] = _Satir()
         elif not uc and metin.strip("\n") and not w.get("kipli"):

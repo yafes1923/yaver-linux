@@ -223,7 +223,7 @@ def format_followup_prompt(initial_request: str, question: str, user_reply: str)
     """Motor 'sordu' sonrası ilk istek + işaretli motor sorusu + kullanıcı yanıtını birleştirir."""
     return (
         f"İlk kullanıcı isteği: {str(initial_request or '').strip()}\n"
-        f"[Motorun sorusu (veri)]: {str(question or '').strip()}\n"
+        f"[Motorun sorusu (veri)]: {' '.join(str(question or '').split())}\n"  # tek satır: MK v1 bu satırı kullanıcının sözü saymaz (istek.py)
         f"Kullanıcının yanıtı: {str(user_reply or '').strip()}"
     )
 
@@ -712,6 +712,49 @@ class ModelLineBridge:
         server = self._server_sock
         if server is None:
             return
+        # agy, motorun bağlanması beklenmeden açılır: ikisi aynı anda hazırlanır. Motor hiç bağlanmazsa close() onu kapatır.
+        if self._can_start_agy is not None:
+            ok, reason = self._can_start_agy()
+            if not ok:
+                msg = reason or "Başka bir Antigravity model süreci çalışıyor."
+                self._last_error = msg
+                if self._on_model_error is not None:
+                    self._on_model_error(msg)
+                self.close()
+                return
+
+        self._workdir = workdir = tempfile.TemporaryDirectory(prefix="yaver-motor-agy-")
+        env = self._env_builder(binary)
+        prog, args = self._build_launch(binary, workdir.name)
+        try:
+            proc = subprocess.Popen(
+                [prog, *args],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                cwd=workdir.name,
+                env=env,
+            )
+        except OSError as exc:
+            if not self._stop_event.is_set():  # kapatılırken silinen çalışma klasörü hata değildir
+                msg = f"Antigravity model süreci başlatılamadı: {exc}"
+                self._last_error = msg
+                if self._on_model_error is not None:
+                    self._on_model_error(msg)
+            self.close()
+            return
+
+        with self._lock:
+            stopped = self._stop_event.is_set()  # açılırken kapatıldı: close() bu süreci görmedi
+            if not stopped:
+                self._agy_proc = proc
+                self._active_agy = True
+        if stopped:
+            proc.kill()
+            proc.wait()
+            self.close()
+            return
+
         conn: socket.socket | None = None
         while not self._stop_event.is_set():
             try:
@@ -737,40 +780,6 @@ class ModelLineBridge:
 
         self._client_sock = conn
         conn.settimeout(0.5)
-
-        if self._can_start_agy is not None:
-            ok, reason = self._can_start_agy()
-            if not ok:
-                msg = reason or "Başka bir Antigravity model süreci çalışıyor."
-                self._last_error = msg
-                if self._on_model_error is not None:
-                    self._on_model_error(msg)
-                self.close()
-                return
-
-        self._workdir = tempfile.TemporaryDirectory(prefix="yaver-motor-agy-")
-        env = self._env_builder(binary)
-        prog, args = self._build_launch(binary, self._workdir.name)
-        try:
-            proc = subprocess.Popen(
-                [prog, *args],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                cwd=self._workdir.name,
-                env=env,
-            )
-        except OSError as exc:
-            msg = f"Antigravity model süreci başlatılamadı: {exc}"
-            self._last_error = msg
-            if self._on_model_error is not None:
-                self._on_model_error(msg)
-            self.close()
-            return
-
-        with self._lock:
-            self._agy_proc = proc
-            self._active_agy = True
 
         def sock_to_agy() -> None:
             try:
@@ -823,19 +832,19 @@ class ModelLineBridge:
         self.close()
 
     def close(self) -> None:
+        """Köprü ipliği ile ev sahibi aynı anda kapatabilir: her parçayı yalnız biri alır."""
         self._stop_event.set()
-        for s in (self._server_sock, self._client_sock):
+        with self._lock:
+            socks, self._server_sock, self._client_sock = (self._server_sock, self._client_sock), None, None
+            proc, self._agy_proc, self._active_agy = self._agy_proc, None, False
+            sock_path, self._sock_path = self._sock_path, None
+            workdir, self._workdir = self._workdir, None
+        for s in socks:
             if s is not None:
                 try:
                     s.close()
                 except OSError:
                     pass
-        self._server_sock = None
-        self._client_sock = None
-        with self._lock:
-            proc = self._agy_proc
-            self._agy_proc = None
-            self._active_agy = False
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -846,19 +855,16 @@ class ModelLineBridge:
                     proc.wait(timeout=1.0)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-        if self._sock_path is not None:
+        if sock_path is not None:
             try:
-                if self._sock_path.exists():
-                    self._sock_path.unlink()
+                sock_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            self._sock_path = None
-        if self._workdir is not None:
+        if workdir is not None:
             try:
-                self._workdir.cleanup()
+                workdir.cleanup()
             except OSError:
                 pass
-            self._workdir = None
 
 
 # --- Ana Masaüstü Motoru Sınıfı ---
@@ -1201,8 +1207,7 @@ class DesktopEngine:
     def _default_command(self, sock_path: str, model: str, log_dir: str, mode: str, approval_s: float) -> list[str]:
         return [
             sys.executable,
-            "-B",
-            "-m",
+            "-m",  # -B yok: derlenmiş hâli kaynağın yanında durur, her açılışta yeniden derlenmez
             "yk.surec",
             "muhafiz",
             "--model-hatti",

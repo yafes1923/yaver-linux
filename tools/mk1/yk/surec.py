@@ -64,27 +64,34 @@ class Surec:
         os.dup2(2, 1)  # yanlışlıkla yazılan bir şey ev sahibinin hattına karışmasın
         self.sure, self.no, self.bekleyen = a.sure, 0, []
         self.g, self.mesgul, self.bitis = 0, "", 0.0  # görev no; motorun şu an yaptığı ("açılış", "görev", "yeni", ""); dur'dan sonraki son an
+        from concurrent.futures import ThreadPoolExecutor
         from .defter import Defter
         from .hakem import Hakem
         from .muhafiz import yasak_listesi
+        from .programlar import Programlar
         from .vekil import Vekil
         self.defter = Defter(a.kayit)
-        try:
-            self.c = Cekirdek(lambda is_, b, s, hata: self.yolla(is_=is_, tur=TUR.get(is_, "eylem"), b=b, s=s, hata=hata))
-            self.m = Muhafiz(self.c, _Onay(self.onay, a.sure), self.defter, yasakli=yasak_listesi(a.yasak), kip=getattr(a, "kip", "oneri"))
-            self.defter.yaz("kip ayarlandı", kip=self.m.kip)
-            self.m.canli = self.canli
+        self.m: Muhafiz | None = None  # kurulana dek hiçbir iş ve model sorusu geçmez
+        try:  # sıra: motor (iplik açılmadan çatallanır), model hattı, sonra çekirdek ve program listesi; hepsi bir arada hazırlanır
             (biz, onun), (mbiz, monun) = socket.socketpair(), socket.socketpair()
             iz = os.open(Path(a.kayit) / "motor-hata.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)  # motor uçbirime yazamaz; boyu sınırlı
-            self.motor = subprocess.Popen([sys.executable, "-B", "-m", "yk.surec", "motor", str(onun.fileno()), str(monun.fileno())], stdin=subprocess.DEVNULL, stdout=iz, stderr=iz, pass_fds=(onun.fileno(), monun.fileno()),
+            self.motor = subprocess.Popen([sys.executable, "-m", "yk.surec", "motor", str(onun.fileno()), str(monun.fileno())], stdin=subprocess.DEVNULL, stdout=iz, stderr=iz, pass_fds=(onun.fileno(), monun.fileno()),
                                           env={k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "LC_ALL", "PYTHONPATH")}, cwd=str(Path(__file__).parents[1]), preexec_fn=motor_siniri)
             os.close(iz)
             onun.close()
             monun.close()
-            self.v = Vekil(a.model_hatti, a.model, mbiz, lambda: self.m.istek is not None and not self.m.durdu, lambda: self.m.son_resim, lambda tur, **k: self.defter.hata(tur, str(k)))
-            self.m.hakem = Hakem(self.v.hakem_sor)
+            self.v = Vekil(a.model_hatti, a.model, mbiz, lambda: self.m is not None and self.m.istek is not None and not self.m.durdu, lambda: self.m.son_resim if self.m else "", lambda tur, **k: self.defter.hata(tur, str(k)))
+            with ThreadPoolExecutor(1) as h:
+                prog = h.submit(Programlar)
+                self.c = Cekirdek(lambda is_, b, s, hata: self.yolla(is_=is_, tur=TUR.get(is_, "eylem"), b=b, s=s, hata=hata))
+            self.m = Muhafiz(self.c, _Onay(self.onay, a.sure), self.defter, prog.result(), yasakli=yasak_listesi(a.yasak), kip=getattr(a, "kip", "oneri"), hakem=Hakem(self.v.hakem_sor))
+            self.defter.yaz("kip ayarlandı", kip=self.m.kip)
+            self.m.canli = self.canli
         except BaseException as e:
             self.defter.hata("açılış", e)
+            for x in ("motor", "v"):  # yarım açılıştan süreç kalmasın
+                if (y := getattr(self, x, None)) is not None:
+                    (y.kill if x == "motor" else y.kapat)()
             raise
         self.s = biz
         self.s.settimeout(5)  # motor yanıtını okumuyorsa beklenmez
