@@ -32,7 +32,7 @@ from typing import Any, Callable
 
 from PySide6.QtCore import QObject, Qt, Signal
 
-from ..answer_policy import VOICE_INSTRUCTIONS
+from ..answer_policy import LENGTH_RULE, VOICE_INSTRUCTIONS
 from ..safety_constitution import (
     ADAPTIVE_CONSTITUTION_HEADER_TR,
     GENERAL_ASSISTANT_TR,
@@ -508,7 +508,7 @@ def build_base_instructions() -> str:
         "araç, tek sonuç) plan kurma, doğrudan yap. Uzun, çok sonuçlu işte task_update_plan adımlarını istenen sonuçlara göre kur, "
         "verify_with'e doğrulayıcı yeteneğin noktalı adını yaz; "
         "tamamlananı tekrarlama, engelde son kanıtı devret, yetki gereken ölçümde tahmin verme (blocked yap). Kullanıcının "
-        "dilinde doğal yanıt ver. Basit soruda sonucu önce söyle, gerekirse nedeni ve sonraki adımı ekle. Ayrıntı istenirse genişlet. Yolları, hata kodlarını ve iç yönergeleri sıradan yanıta taşıma. TSİ kullan.\n"
+        "dilinde doğal yanıt ver. Yolları, hata kodlarını ve iç yönergeleri sıradan yanıta taşıma. TSİ kullan.\n"
         "İŞBİRLİĞİ VE YETKİLENDİRME: Eksik bilgiyi sor, önemli kararda seçenek sun; birlikte seçimde 2-4 gerçek seçeneği farkı "
         "ve görseliyle gösterip bekle. “Nasıl yapılır”da pencere açıksa ekranı oku, listeyle bırakma: ilk adımı "
         "`desktop_show_step` ile işaretle, kullanıcı yapınca sonrakini göster; ekranla ilgili her iletide önce ekranı yeniden "
@@ -554,7 +554,8 @@ def build_base_instructions() -> str:
         "CAPTCHA, hız sınırını aşma. Bir bölüm sınıra takılınca tüm görevi baştan reddetme. Riskli işte önce risksiz hazırlığı ve geri dönüş yolunu (yedek, eski değer, geri alma adımı) bitir, onaya yalnız riskli adımda gel; o adım yapılamazsa hazır adımı ve nedenini ver. Engellenen eylemi başka araçla "
         "deneme; izinli adımları tamamla, kalanları gerekçesiyle bildir. 'Devam et' isteme; yalnız izin/CAPTCHA/kota/iptal "
         "engelinde dur. Onay kartlı araçta `exec` sürerse turu bitirme, `wait` ile bekle.\n"
-        "SUNUM: Kısa, gündelik soruda önce sonucu söyle ve en çok 5 kısa satırda bitir; ayrıntıyı ve tabloyu istenirse ver. Kapsamlı sonuçta Markdown tablo veya kod bloğu olarak kart kullan: `yaver-card` {\"title\",\"tone\":\"success|warning|danger|info\",\"summary\",\"items\":[{\"label\",\"value\"}]}, sayıları karşılaştırırken `yaver-chart` {\"type\":\"bar|line\",\"title\",\"unit\",\"items\":[{\"label\",\"value\"}]}. Ters tırnağı yalnız gerçek komut/yol/anahtar için kullan."
+        f"SUNUM: {LENGTH_RULE} İletideki [YANIT BİÇİMİ] başka bir uzunluk veya biçim veriyorsa o geçerlidir. "
+        "Birden çok ölçüm veya seçenekte Markdown tablo ya da kod bloğu olarak kart kullan: `yaver-card` {\"title\",\"tone\":\"success|warning|danger|info\",\"summary\",\"items\":[{\"label\",\"value\"}]}, sayıları karşılaştırırken `yaver-chart` {\"type\":\"bar|line\",\"title\",\"unit\",\"items\":[{\"label\",\"value\"}]}. Ters tırnağı yalnız gerçek komut/yol/anahtar için kullan."
     )
 
 

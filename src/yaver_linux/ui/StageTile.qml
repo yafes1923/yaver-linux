@@ -14,6 +14,9 @@ Rectangle {
     readonly property string value: String((info && info.value) || "")
     readonly property string number: String((info && info.number) || "")
 
+    // As in the chat: pictures and HTML of the answer are taken out, so a tile never asks a server for anything.
+    function safe(part) { return part.length > 0 ? backend.messageHtml(part, false, [], true).replace(/margin-bottom:9px/g, "margin-bottom:0") : "" }
+
     objectName: "stageTile"
     implicitHeight: column.implicitHeight + 28
     radius: 14
@@ -31,6 +34,7 @@ Rectangle {
             Text {
                 visible: tile.number.length > 0
                 text: tile.number
+                textFormat: Text.PlainText
                 color: tile.ink
                 font.pixelSize: 15; font.weight: Font.DemiBold
             }
@@ -42,8 +46,8 @@ Rectangle {
             Text {
                 Layout.fillWidth: true
                 visible: tile.title.length > 0
-                text: tile.title
-                textFormat: Text.MarkdownText
+                text: tile.safe(tile.title)
+                textFormat: Text.RichText
                 color: tile.value.length > 0 ? SharedTheme.stageMuted : SharedTheme.stageText
                 font.pixelSize: 13; font.weight: Font.Medium
                 wrapMode: Text.WordWrap
@@ -53,8 +57,8 @@ Rectangle {
             objectName: "stageTileValue"
             visible: tile.value.length > 0
             Layout.fillWidth: true
-            text: tile.value
-            textFormat: Text.MarkdownText
+            text: tile.safe(tile.value)
+            textFormat: Text.RichText
             color: SharedTheme.stageText
             linkColor: SharedTheme.stageAccent
             font.pixelSize: tile.large ? 18 : 15

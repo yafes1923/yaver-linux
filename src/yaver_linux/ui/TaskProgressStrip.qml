@@ -3,7 +3,7 @@ import QtQuick.Layouts
 
 // Honest, real-data task progress strip.
 // NEVER displays fabricated percentages or guessed ETAs:
-// - Shows step ratio and progress bar ONLY when real plan steps exist (`steps.length > 0`).
+// - Shows step ratio and progress bar ONLY for a real plan (`planned` and `steps.length > 0`).
 // - Shows elapsed duration ONLY when caller supplies real measured seconds (`elapsedSeconds >= 0`).
 Rectangle {
     id: strip
@@ -12,9 +12,9 @@ Rectangle {
 
     property bool active: false
     property string statusText: ""
-    property string phaseLabel: ""
-    // Real plan steps: [{ title: "...", status: "completed" | "in_progress" | "pending" | "failed" }]
+    // [{ title, status }]; status: completed, in_progress, pending, failed, denied, blocked, skipped, or "" when no result was reported
     property var steps: []
+    property bool planned: true  // false: the steps so far; how many will follow is not known, so no ratio and no bar
     property int elapsedSeconds: -1
     property bool cancellable: false
     property bool expandedSteps: false
@@ -71,22 +71,11 @@ Rectangle {
         return cleaned
     }
 
-    function sanitizePhaseLabel(raw) {
-        var txt = String(raw || "").trim()
-        if (!txt) return ""
-        var lower = txt.toLowerCase()
-        if (lower.indexOf("kriter") >= 0 || /^\s*(?:tur|deneme|round)?\s*\d+\s*\/\s*\d+\s*$/i.test(txt)) {
-            return ""
-        }
-        return txt
-    }
-
     readonly property string displayStatusText: {
         var cleaned = sanitizeStatusText(statusText)
         if (cleaned.length > 0) return cleaned
         return active ? "Kontrol ediliyor…" : ""
     }
-    readonly property string displayPhaseLabel: sanitizePhaseLabel(phaseLabel)
 
     // Visible ONLY while the task is actively running (prevents lingering or duplicate bars after completion)
     visible: active
@@ -102,90 +91,83 @@ Rectangle {
         anchors.margins: 9
         spacing: 7
 
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
-            spacing: 8
+            columns: strip.width < 480 ? 1 : 2  // narrow: the numbers and the buttons go below the words
+            columnSpacing: 8; rowSpacing: 6
 
-            UiBusy {
-                visible: strip.active
-                running: strip.active && strip.visible
-                Layout.preferredWidth: 18
-                Layout.preferredHeight: 18
-            }
-
-            Text {
-                objectName: "taskProgressStatusText"
+            RowLayout {
                 Layout.fillWidth: true
-                text: strip.displayStatusText
-                textFormat: Text.PlainText
-                color: theme.text
-                font.pixelSize: 12
-                font.weight: Font.Medium
-                wrapMode: Text.WordWrap
-            }
+                spacing: 8
 
-            Rectangle {
-                visible: strip.displayPhaseLabel.length > 0
-                radius: 5
-                color: theme.raised
-                border.color: theme.accentBorder
-                implicitWidth: phaseTxt.implicitWidth + 10
-                implicitHeight: 20
+                UiBusy {
+                    visible: strip.active
+                    running: strip.active && strip.visible
+                    Layout.preferredWidth: 18
+                    Layout.preferredHeight: 18
+                }
+
                 Text {
-                    id: phaseTxt
-                    anchors.centerIn: parent
-                    text: strip.displayPhaseLabel
+                    objectName: "taskProgressStatusText"
+                    Layout.fillWidth: true
+                    text: strip.displayStatusText
                     textFormat: Text.PlainText
-                    color: theme.accentSoft
+                    color: theme.text
                     font.pixelSize: 12
                     font.weight: Font.Medium
+                    wrapMode: Text.WordWrap
                 }
             }
+            Flow {
+                Layout.fillWidth: strip.width < 480
+                spacing: 8
+                Text {
+                    objectName: "taskProgressStepCount"
+                    visible: strip.totalSteps > 0
+                    height: 24; verticalAlignment: Text.AlignVCenter
+                    text: strip.planned ? strip.completedSteps + " / " + strip.totalSteps + " adım" : strip.totalSteps + ". adım"
+                    textFormat: Text.PlainText
+                    color: theme.accentSoft
+                    font.family: "monospace"
+                    font.pixelSize: 12
+                    font.weight: Font.DemiBold
+                }
 
-            Text {
-                objectName: "taskProgressStepCount"
-                visible: strip.totalSteps > 0
-                text: strip.completedSteps + " / " + strip.totalSteps + " adım"
-                textFormat: Text.PlainText
-                color: theme.accentSoft
-                font.family: "monospace"
-                font.pixelSize: 12
-                font.weight: Font.DemiBold
-            }
+                Text {
+                    objectName: "taskProgressElapsed"
+                    visible: strip.elapsedLabel.length > 0
+                    height: 24; verticalAlignment: Text.AlignVCenter
+                    text: strip.elapsedLabel
+                    textFormat: Text.PlainText
+                    color: theme.subtle
+                    font.family: "monospace"
+                    font.pixelSize: 12
+                }
 
-            Text {
-                objectName: "taskProgressElapsed"
-                visible: strip.elapsedLabel.length > 0
-                text: strip.elapsedLabel
-                textFormat: Text.PlainText
-                color: theme.subtle
-                font.family: "monospace"
-                font.pixelSize: 12
-            }
+                ActionButton {
+                    visible: strip.totalSteps > 0
+                    text: strip.expandedSteps ? "Gizle" : "Adımlar"
+                    compact: true; quiet: true
+                    implicitHeight: 24
+                    onClicked: strip.expandedSteps = !strip.expandedSteps
+                }
 
-            ActionButton {
-                visible: strip.totalSteps > 0
-                text: strip.expandedSteps ? "Gizle" : "Adımlar"
-                compact: true; quiet: true
-                implicitHeight: 24
-                onClicked: strip.expandedSteps = !strip.expandedSteps
-            }
-
-            ActionButton {
-                objectName: "taskProgressCancelButton"
-                visible: strip.active && strip.cancellable
-                text: "Durdur"
-                tone: "danger"
-                compact: true
-                implicitHeight: 24
-                onClicked: strip.cancelRequested()
+                ActionButton {
+                    objectName: "taskProgressCancelButton"
+                    visible: strip.active && strip.cancellable
+                    text: "Durdur"
+                    tone: "danger"
+                    compact: true
+                    implicitHeight: 24
+                    onClicked: strip.cancelRequested()
+                }
             }
         }
 
         // Honest deterministic step bar (ONLY shown when real steps exist)
         Rectangle {
             objectName: "taskProgressBarTrack"
-            visible: strip.totalSteps > 0
+            visible: strip.planned && strip.totalSteps > 0
             Layout.fillWidth: true
             height: 6
             radius: 3
@@ -210,17 +192,19 @@ Rectangle {
                 model: strip.steps
                 delegate: RowLayout {
                     required property var modelData
-                    readonly property string st: String((modelData && modelData.status) || "pending")
+                    readonly property string st: String((modelData && modelData.status) || "")
                     Layout.fillWidth: true
                     spacing: 8
                     Rectangle {
                         width: 8; height: 8; radius: 4
                         color: st === "completed" ? theme.success
                             : st === "in_progress" ? theme.accent
-                            : st === "failed" ? theme.danger : theme.borderStrong
+                            : st === "failed" ? theme.danger
+                            : st === "denied" || st === "blocked" ? theme.warning : theme.borderStrong
                     }
                     Text {
                         Layout.fillWidth: true
+                        Layout.minimumWidth: 0
                         text: String((modelData && modelData.title) || "")
                         textFormat: Text.PlainText
                         color: st === "completed" ? theme.muted : theme.text
@@ -231,11 +215,16 @@ Rectangle {
                     Text {
                         text: st === "completed" ? "Tamamlandı"
                             : st === "in_progress" ? "Çalışıyor"
-                            : st === "failed" ? "Başarısız" : "Bekliyor"
+                            : st === "failed" ? "Başarısız"
+                            : st === "denied" ? "Onaylanmadı"
+                            : st === "blocked" ? "Engellendi"
+                            : st === "skipped" ? "Atlandı"
+                            : st === "pending" ? "Bekliyor" : ""
                         textFormat: Text.PlainText
                         color: st === "completed" ? theme.success
                             : st === "in_progress" ? theme.accentSoft
-                            : st === "failed" ? theme.danger : theme.subtle
+                            : st === "failed" ? theme.danger
+                            : st === "denied" || st === "blocked" ? theme.warning : theme.subtle
                         font.pixelSize: 12
                     }
                 }

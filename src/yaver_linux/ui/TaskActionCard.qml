@@ -197,14 +197,14 @@ ColumnLayout {
         title: backend.desktopTasks.plan.title || "Adımlı işlem"
         stage: backend.desktopTasks.state
         privileged: true
-        Text { Layout.fillWidth: true; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; text: backend.desktopTasks.status }
+        Text { Layout.fillWidth: true; color: theme.textSecondary; font.pixelSize: 12; wrapMode: Text.WordWrap; text: backend.desktopTasks.status; textFormat: Text.PlainText }
         DetailsSection {
             Layout.fillWidth: true
             visible: backend.desktopTasks.steps.length > 0
             title: "İşlem adımları"
             Repeater {
                 model: backend.desktopTasks.steps
-                delegate: Text { required property var modelData; Layout.fillWidth: true; color: theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; text: modelData.title + " · " + modelData.state }
+                delegate: Text { required property var modelData; Layout.fillWidth: true; color: theme.muted; font.pixelSize: 12; wrapMode: Text.Wrap; text: modelData.title + " · " + modelData.state; textFormat: Text.PlainText }
             }
         }
         RowLayout {

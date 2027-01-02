@@ -154,6 +154,7 @@ Rectangle {
             id: stage
             objectName: "videoStage"
             Layout.fillWidth: true
+            Layout.maximumWidth: 400  // the title and the play button stay in view below the picture
             readonly property real stageWidth: width > 0 ? width : Math.max(280, Math.min(658, (card.width > 0 ? card.width - 22 : 480)))
             implicitHeight: Math.max(160, Math.min(380, Math.round(stageWidth * 9 / 16)))
             Layout.preferredHeight: implicitHeight
