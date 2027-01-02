@@ -57,7 +57,24 @@ def _snapshot(*args: str) -> str:
     return r.stdout.strip() if r.returncode == 0 and r.stdout.strip().isdigit() else ""
 
 
-def refuse_older(package: str, *, run=_run) -> None:
+def only_yaver_repo(*, run=_run) -> str:
+    """A pacman.conf that knows nothing but Yaver's own signed repository. The database, its lock, the keyring and the hooks stay the
+    system's, so only Yaver's list is refreshed: the distribution's lists stay as old as the installed packages, and a dependency
+    that is not met stops the work instead of being taken from a newer list (no partial upgrade)."""
+    lines = ["[options]"]
+    for key in ("RootDir", "DBPath", "CacheDir", "HookDir", "GPGDir", "LogFile", "Architecture"):
+        r = run(["/usr/bin/pacman-conf", key], timeout=20)
+        if r.returncode != 0:
+            raise SetupError("pacman ayarları okunamadı; hiçbir şey değiştirilmedi.")
+        for value in r.stdout.split():
+            if not re.fullmatch(r"[A-Za-z0-9/._+-]+", value):
+                raise SetupError(f"pacman ayarı beklenmeyen biçimde: {key}")
+            lines.append(f"{key} = {value}")
+    return "\n".join([*lines, "SigLevel = Required TrustedOnly", f"[{YAVER_HELPER_REPO}]", "SigLevel = Required TrustedOnly",
+                      f"Server = {YAVER_HELPER_REPO_DIR.as_uri()}", ""])
+
+
+def refuse_older(package: str, *, run=_run, options: tuple[str, ...] = ()) -> None:
     """An old package keeps its good signature: a version with a known hole must not come back with it."""
     installed = run(["/usr/bin/pacman", "-Q", YAVER_HELPER_PACKAGE], timeout=20)
     if installed.returncode != 0:
@@ -66,7 +83,7 @@ def refuse_older(package: str, *, run=_run) -> None:
         offered = run(["/usr/bin/pacman", "-Qp", package], timeout=60)
         new = (offered.stdout.split() or [""])[-1]
     else:
-        offered = run(["/usr/bin/pacman", "-Sp", "--print-format", "%v", package], timeout=60)
+        offered = run(["/usr/bin/pacman", "-Sp", *options, "--print-format", "%v", package], timeout=60)
         new = offered.stdout.strip()
     old = (installed.stdout.split() or [""])[-1]
     order = run(["/usr/bin/vercmp", new, old], timeout=20).stdout.strip() if offered.returncode == 0 and new and old else ""
@@ -98,14 +115,21 @@ def check_list(database: Path, packages: list[Path], *, run=_run) -> None:
 
 def update_helpers(*, run=_run) -> str:
     check_helper_repository()
+    with tempfile.TemporaryDirectory(prefix="yaver-pacman-") as private:  # root's own, mode 0700
+        conf = Path(private) / "pacman.conf"
+        conf.write_text(only_yaver_repo(run=run), encoding="utf-8")
+        return _update_helpers(("--config", str(conf)), run=run)
+
+
+def _update_helpers(only_yaver: tuple[str, ...], *, run) -> str:
     package = f"{YAVER_HELPER_REPO}/{YAVER_HELPER_PACKAGE}"
-    r = run(["/usr/bin/pacman", "-Sy", "--noconfirm"])
+    r = run(["/usr/bin/pacman", "-Sy", *only_yaver, "--noconfirm"])
     if r.returncode != 0:
         raise SetupError(((r.stderr.strip() or r.stdout.strip()).splitlines() or ["pacman başarısız"])[-1][:200])
-    refuse_older(package, run=run)
+    refuse_older(package, run=run, options=only_yaver)
     pre = _snapshot("-t", "pre", "-d", "yaver-linux-helpers guncelleme")
     # Older installs hold an unowned copy of the monitor; only that one path may be taken over by the package.
-    r = run(["/usr/bin/pacman", "-S", "--needed", "--noconfirm",
+    r = run(["/usr/bin/pacman", "-S", *only_yaver, "--needed", "--noconfirm",
              "--overwrite", "usr/lib/yaver-linux/guardian-access-monitor", package])
     if pre:
         _snapshot("-t", "post", "--pre-number", pre, "-d", "yaver-linux-helpers guncellendi")
