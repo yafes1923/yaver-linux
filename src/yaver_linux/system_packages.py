@@ -42,13 +42,27 @@ NEEDS: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
 }
 # What a normal installation cannot do without; the rest is asked for where it is used.
 REQUIRED = ("admin", "signature", "keys", "sandbox", "portal", "screen", "download", "notify", "media", "audio", "clipboard", "access", "desktop", "pdf", "apps")
+# Without any of these not even a minimal installation works as it should.
+MINIMAL = ("admin", "keys", "sandbox", "portal", "screen")
 _PROGRAMS = {"signature": ("openssl",), "notify": ("notify-send",), "media": ("ffmpeg", "ffprobe"), "audio": ("pactl",),
              "clipboard": ("wl-copy", "wl-paste"), "desktop": ("gdbus", "gio"), "pdf": ("pdftotext",)}
-_FAMILIES = (("pacman", {"arch", "cachyos", "manjaro", "endeavouros"}), ("apt", {"debian", "ubuntu"}), ("dnf", {"fedora", "rhel"}))
+# What to look for where the package names are not known.
+_LOOK_FOR = {**_PROGRAMS, "admin": ("pkexec",), "keys": ("secret-tool",), "sandbox": ("bwrap", "xdg-dbus-proxy"),
+             "portal": ("xdg-desktop-portal-kde",), "screen": ("gst-launch-1.0", "GStreamer PipeWire eklentisi"), "download": ("curl",),
+             "access": ("at-spi2-core",), "apps": ("PyGObject", "PackageKit")}
+# A derivative names its base in ID_LIKE; the best known ones are also recognised without it.
+_FAMILIES = (("pacman", {"arch", "cachyos", "manjaro", "endeavouros"}), ("apt", {"debian", "ubuntu", "linuxmint", "pop", "zorin", "neon"}),
+             ("dnf", {"fedora", "rhel"}))
 _COMMANDS = {"pacman": ("/usr/bin/pacman", "-S", "--needed", "--noconfirm", "--"),
              "apt": ("/usr/bin/apt-get", "install", "-y", "--"),
              "dnf": ("/usr/bin/dnf", "install", "-y", "--")}
 _SHOWN = {"pacman": "sudo pacman -S --needed", "apt": "sudo apt install", "dnf": "sudo dnf install"}
+
+
+def family_manager(release: dict[str, str]) -> str:
+    """The package manager an os-release belongs to; empty when it is not one of the known families."""
+    names = {release.get("ID", ""), *release.get("ID_LIKE", "").split()}
+    return next((name for name, family in _FAMILIES if names & family), "")
 
 
 def manager() -> str:
@@ -57,8 +71,8 @@ def manager() -> str:
         release = platform.freedesktop_os_release()
     except OSError:
         return ""
-    names = {release.get("ID", ""), *release.get("ID_LIKE", "").split()}
-    return next((name for name, family in _FAMILIES if names & family and os.access(_COMMANDS[name][0], os.X_OK)), "")
+    name = family_manager(release)
+    return name if name and os.access(_COMMANDS[name][0], os.X_OK) else ""
 
 
 def _gst_plugin(name: str) -> bool:
@@ -130,6 +144,22 @@ def command_for(needs: list[str]) -> str:
     return f"{_SHOWN[name]} {' '.join(names)}" if names else ""
 
 
+def look_for(needs: list[str]) -> str:
+    """The same parts by package name, or by program name on a distribution whose package names are not known."""
+    name = manager()
+    return ", ".join(dict.fromkeys(p for need in needs for p in (packages(need, name) or _LOOK_FOR.get(need, ()))))
+
+
+def sandbox_works() -> bool:
+    """Being installed is not enough: Ubuntu 24.04 and what is built on it can keep bwrap from starting."""
+    try:
+        return subprocess.run(["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+                               "--symlink", "usr/lib64", "/lib64", "--unshare-all", "--die-with-parent", "/usr/bin/true"],
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def missing() -> list[str]:
     """Required parts that are not there. The KDE screen permission only counts on a KDE desktop."""
     kde = "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").upper()
@@ -176,8 +206,13 @@ def install_all(needs: list[str], progress: Callable[[float, str], None], *, run
 
 
 def main(args: list[str]) -> int:
-    """For kur.sh: `durum` lists every required part, `kur` installs the missing ones, `eksik` names them for the last line."""
+    """For kur.sh: `durum` lists every required part, `kur` installs the missing ones, `eksik` names them for the last line and
+    `komut` installs them from a terminal. `minimal` as the second word looks only at what a minimal installation needs."""
     left = missing()
+    if args[1:] == ["minimal"]:
+        left = [need for need in left if need in MINIMAL]
+    if args[1:] in (["minimal"], ["normal"]):
+        args = args[:1]
     if args == ["durum"]:
         for need in REQUIRED:
             if need in left or present(need):
@@ -187,7 +222,12 @@ def main(args: list[str]) -> int:
         print("  " + said)
         return 0 if ok else 1
     elif args == ["eksik"]:
-        print(", ".join(NEEDS[need][0] for need in left))
+        names = [NEEDS[need][0] for need in left]
+        if "sandbox" not in left and not sandbox_works():
+            names.append("Yalıtım araçları (kurulu, ama bu sistemde çalışmıyor)")
+        print(", ".join(names))
+    elif args == ["komut"]:
+        print(command_for(left))
     else:
         return 2
     return 0

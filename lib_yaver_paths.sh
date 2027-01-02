@@ -56,7 +56,7 @@ yaver_detect_platform() {
   [[ -n "$YAVER_OS_NAME" ]] || YAVER_OS_NAME="${YAVER_OS_ID:-bilinmeyen dağıtım}"
   case " ${YAVER_OS_ID} ${YAVER_OS_LIKE} " in
     *" arch "*|*" cachyos "*|*" manjaro "*|*" endeavouros "*) YAVER_OS_FAMILY="arch" ;;
-    *" debian "*|*" ubuntu "*) YAVER_OS_FAMILY="debian" ;;
+    *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*|*" zorin "*|*" neon "*) YAVER_OS_FAMILY="debian" ;;
     *" fedora "*|*" rhel "*) YAVER_OS_FAMILY="fedora" ;;
     *" suse "*|*" opensuse "*) YAVER_OS_FAMILY="suse" ;;
     *) YAVER_OS_FAMILY="other" ;;
