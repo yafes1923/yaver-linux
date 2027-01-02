@@ -54,7 +54,7 @@ Rectangle {
                 ActionButton { text: "Önceki 100 konuşma"; enabled: !backend.memory.busy; onClicked: backend.memory.historyPage(-1) }
                 ActionButton { text: "Sonraki 100 konuşma"; enabled: !backend.memory.busy && backend.memory.conversations.length === 100; onClicked: backend.memory.historyPage(1) }
             }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.memory.status; color: theme.muted }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.memory.status; textFormat: Text.PlainText; color: theme.muted }
         }
     }
     UiDialog {
@@ -230,7 +230,7 @@ Rectangle {
         RowLayout {
             visible: backend.network.busy
             UiBusy { objectName: "chatSearchProgress"; running: backend.network.busy; Layout.preferredWidth: 24; Layout.preferredHeight: 24 }
-            Text { Layout.fillWidth: true; text: backend.network.status; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }
+            Text { Layout.fillWidth: true; text: backend.network.status; textFormat: Text.PlainText; color: theme.muted; font.pixelSize: 12; wrapMode: Text.WordWrap }
         }
         Text {
             objectName: "voiceTranscriptBanner"
@@ -432,6 +432,7 @@ Rectangle {
                                 objectName: "messageStatusLabel"
                                 visible: messageColumn.displayStatusText.length > 0 && !messageColumn.showProgressStrip
                                 text: messageColumn.displayStatusText
+                                textFormat: Text.PlainText
                                 color: messageColumn.isAwaitingAuthorization
                                     ? theme.info
                                     : (messageColumn.isAwaitingApprovalStatus ? theme.warning : theme.muted)

@@ -603,6 +603,7 @@ Item {
                 Text {
                     objectName: "yaverStateLabel"
                     text: yaverPage.telling ? yaverPage.activity.label : yaverPage.stateLabelTr
+                    textFormat: Text.PlainText
                     color: "#e2e8f0"
                     font.pixelSize: 13
                     font.weight: Font.Medium
@@ -668,6 +669,7 @@ Item {
                     objectName: "yaverOutputMixerWarningText"
                     Layout.fillWidth: true
                     text: mixerWarningBanner.warningText
+                    textFormat: Text.PlainText
                     color: "#fde68a"
                     font.pixelSize: 12
                     wrapMode: Text.WordWrap
@@ -724,6 +726,7 @@ Item {
                 anchors.centerIn: parent
                 width: Math.min(parent.width - 64, 720)
                 text: yaverPage.subtitleText
+                textFormat: Text.PlainText
                 color: "#e2e8f0"
                 font.pixelSize: 14
                 horizontalAlignment: Text.AlignHCenter

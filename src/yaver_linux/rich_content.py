@@ -478,8 +478,13 @@ def _sanitize_http_url(url: Any, *, https_only: bool = False) -> str:
     return raw
 
 
+# A card loads its picture as soon as it is seen, and the address is written by the model: any other host could be told
+# something through it without a click. The owner of a page cannot read the logs of these.
+_CARD_IMAGE_HOSTS = frozenset({"i.ytimg.com", "img.youtube.com", "i.vimeocdn.com", "upload.wikimedia.org"})
+
+
 def _sanitize_image_url(url: Any, *, allow_local: bool = True) -> str:
-    """Allow safe public raster image URLs (no SVG/SSRF) or verified non-sensitive local raster files."""
+    """Allow raster images of a few public picture hosts or verified non-sensitive local raster files."""
     raw = _clean_text(url, max_len=2048)
     if not raw:
         return ""
@@ -505,7 +510,7 @@ def _sanitize_image_url(url: Any, *, allow_local: bool = True) -> str:
     if not safe:
         return ""
     path_low = (urlparse(safe).path or "").lower()
-    if path_low.endswith((".svg", ".svgz")):
+    if path_low.endswith((".svg", ".svgz")) or (urlparse(safe).hostname or "").lower() not in _CARD_IMAGE_HOSTS:
         return ""
     return safe
 

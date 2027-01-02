@@ -41,6 +41,7 @@ Item {
         Text {
             objectName: "stageActivityLabel"
             text: stage.live ? (stage.activity ? stage.activity.label : "Çalışıyor") : "Yanıt"
+            textFormat: Text.PlainText
             color: SharedTheme.stageText
             font.pixelSize: 13; font.weight: Font.DemiBold
         }
