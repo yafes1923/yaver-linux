@@ -96,8 +96,8 @@ class Hakem:
         try:
             ham = self._sor(istem, self.sure)
         except Exception:
-            sonuc = "ISTENMEDI"
-        else:
-            sonuc = yanit_coz(ham)
-        self.onbellek[anahtar] = sonuc
+            ham = ""
+        sonuc = yanit_coz(ham)
+        if ham:  # yanıt gelmediyse iş yine reddedilir, ama bu bir karar değildir: sonraki deneme yeniden sorar (kota sürer)
+            self.onbellek[anahtar] = sonuc
         return sonuc

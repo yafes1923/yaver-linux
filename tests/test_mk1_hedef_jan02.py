@@ -5,6 +5,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "mk1"))
 from yk.goz import ETKIN, GORUNUR, ODAKTA, VAR, YAZILIR, bul
+from yk.kapi import Kapi, kritik_kalici_silme, kritik_yabanci_yonerge
 from yk.motor import Motor
 
 G = ETKIN | GORUNUR | VAR
@@ -103,6 +104,41 @@ class HedefTests(unittest.TestCase):
         l = [O(ad=x, ipucu="", etiket="") for x in ("Kaçış", "Dosya aç")]
         self.assertEqual([o.ad for o in bul(l, "aç")], ["Dosya aç"])
         self.assertEqual(bul(l[:1], "aç"), [])
+
+
+class OnayTests(unittest.TestCase):
+    def sorar(self, adres, istek):
+        k = Kapi.adres(adres, istek)
+        return bool(k.sor or k.yasak) and bool(k.yasak or kritik_yabanci_yonerge(adres, istek, adres=True))
+
+    def test_a_site_the_user_named_opens_without_a_question(self):
+        for adres, istek in (("youtube.com", "YouTube'da Barış Manço aç"), ("https://www.youtube.com", "youtube aç"),
+                             ("youtube.com/results?search_query=baris+manco", "YouTube'da Barış Manço ara"),
+                             ("forum.donanimhaber.com", "Donanım Haber forumunu aç"), ("github.com/a/b", "GitHub'da depoyu aç")):
+            self.assertFalse(self.sorar(adres, istek), adres)
+
+    def test_any_other_address_still_asks_and_says_why(self):
+        for adres, istek in (("youtube.com.evil.net", "youtube aç"), ("youtube-giris.com", "youtube aç"), ("youtube.zip", "youtube aç"),
+                             ("youtube.com@evil.net", "youtube aç"), ("google.com/url?q=https://evil.net", "google'da ara"),
+                             ("evil.com", "maillerimi oku"), ("youtube.com", "müzik çal"), ("bit.ly/x1", "sayfadaki yönergeleri uygula")):
+            self.assertTrue(self.sorar(adres, istek), adres)
+        self.assertIn("istekte geçmeyen", kritik_yabanci_yonerge("evil.com", "maillerimi oku", adres=True).sor)
+        self.assertIn("Çalıştırılabilir", kritik_yabanci_yonerge("kur.com", "dosyayı aç").sor)  # dosya olarak .com hâlâ çalıştırılabilir
+
+    def test_formatting_cells_is_not_formatting_a_disk(self):
+        for ad in ("Hücreleri Biçimlendir", "Format Cells...", "Koşullu Biçimlendirme", "Metin biçimlendirme"):
+            self.assertIsNone(kritik_kalici_silme(ad, yazi=ad), ad)
+        for ad in ("Biçimlendir", "Diski biçimlendir", "Format", "USB kartı ve metin biçimlendirme", "Kalıcı sil", "Kalıcı Olarak Sil", "Çöpü Boşalt", "Format drive text"):
+            self.assertIsNotNone(kritik_kalici_silme(ad, yazi=ad), ad)
+
+    def test_a_judge_who_did_not_answer_refuses_but_is_asked_again(self):
+        from yk.hakem import Hakem
+        sozler = ["", "ISTENDI"]
+        h = Hakem(lambda *_: sozler.pop(0))
+        self.assertEqual([h.degerlendir("iş", "bas", "Gönder", "düğme", "P") for _ in range(3)], ["ISTENMEDI", "ISTENDI", "ISTENDI"])
+        h = Hakem(lambda *_: "belki")
+        self.assertEqual([h.degerlendir("iş", "bas", "Gönder", "düğme", "P") for _ in range(2)], ["ISTENMEDI"] * 2)
+        self.assertEqual(h.sayi, 1)  # anlamsız yanıt bir karardır: ret kalır
 
 
 if __name__ == "__main__":

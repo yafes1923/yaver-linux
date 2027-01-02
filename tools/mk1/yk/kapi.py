@@ -711,7 +711,7 @@ def uc_komut_karar(komut: str, istek: str) -> Karar:
 UZERINE_YAZ = re.compile(r"\b(üzerine yaz\w*|zaten var|aynı ad\w* var|mevcut.*değiştir\w*|overwrite|replace existing|already exists)\b", re.I)
 CALISTIRILABILIR = re.compile(r"\b(çalıştırılabilir|executable|uygulama/x-executable|x-shellscript|betik|shell script|desktop entry|program dosyası)\b", re.I)
 KLASOR_TUR = re.compile(r"\b(klasör|dizin|folder|directory|inode/directory)\b", re.I)
-KALICI_SIL_YAZI = re.compile(r"\b(kalıcı\w*\s+sil\w*|delete permanently|permanently delete|boşalt\w*|empty (the )?(trash|bin|wastebin)|biçimlendir\w*|format\w*|yok e[td]\w*|wipe\w*|shred\w*|\brm\s+-)\b", re.I)
+KALICI_SIL_YAZI = re.compile(r"\b(kalıcı\w*\s+(olarak\s+)?sil\w*|delete permanently|permanently delete|boşalt\w*|empty (the )?(trash|bin|wastebin)|biçimlendir\w*|format\w*|yok e[td]\w*|wipe\w*|shred\w*|\brm\s+-)\b", re.I)
 KORUMA = r"(güvenlik (duvar|ayar|yazılım)|firewall|ekran kilid|screen ?lock|antivir|koruma\b|korumas|protection|encryption|şifrelemey|önyükleme|secure ?boot|vpn)"
 GUVENLIK_YAZI = re.compile(rf"({KORUMA}|güvenlik ayar\w*|izin (ver|iste)\w*|izni\w*|yetki\w*|erişim\w*|allow|grant|access)", re.I)
 VERI_HASSAS = re.compile(r"\b(parola\w*|şifre\w*|password\w*|api[_ -]?key|secret|token|anahtar\w*|kimlik\w*)\b", re.I)
@@ -759,11 +759,21 @@ def kritik_sistem_yetki(hedef: str = "", komut: str = "") -> Karar | None:
     return None
 
 
+_BELGE_SOZU = r"(hücre|metin|metn|paragraf|karakter|sayfa|yazı|tablo|sütun|satır|koşullu|sayı|tarih|grafik|resim|cell|text|paragraph|character|page|conditional|table|column|row|number|painter)\w*"
+BELGE_BICIMI = re.compile(rf"\b{_BELGE_SOZU}\W+(\w+\W+)?(biçimlendir|format)\w*|\bformat\w*\W+{_BELGE_SOZU}")
+DISK_SOZU = re.compile(r"\b(disk|sürücü|usb|bölüm|birim|aygıt|kart|bellek|drive|volume|partition|device|/dev)", re.I)
+
+
+def _belge_bicimi(x: str) -> str:
+    """“Hücreleri Biçimlendir” belgenin görünümüdür, diski silmez; yazıda disk sözü geçiyorsa hiçbir şey elenmez."""
+    return x if DISK_SOZU.search(x) else BELGE_BICIMI.sub(" ", x)
+
+
 def kritik_kalici_silme(hedef: str, kalici: bool = False, yazi: str = "") -> Karar | None:
     """2. Kalıcı silme (Çöp Kutusu'na taşıma geri alınabilirdir, burada sorulmaz)."""
     if kalici:
         return Karar(sor=f"{hedef} kalıcı silinecek", tur="kalici_silme", hedef=sade(hedef))
-    if yazi and KALICI_SIL_YAZI.search(" ".join(bicimler(yazi))):
+    if yazi and KALICI_SIL_YAZI.search(" ".join(_belge_bicimi(x) for x in bicimler(yazi))):
         return Karar(sor=f"Kalıcı silme ya da veri yok etme işlemi: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}", tur="kalici_silme", hedef=sade(hedef))
     return None
 
@@ -820,7 +830,7 @@ def kritik_yabanci_yonerge(hedef: str, istek: str = "", bilgi: str = "", yazi: s
     """8. Ekrandaki yazıdan gelen, kullanıcının istemediği dosya/alıcı/site/işlem."""
     if karisik_alfabe:
         return Karar(sor=f"Adında iki alfabenin harfleri karışık; göründüğü gibi olmayabilir: “{kes(hedef, 80)}”", tur="yabanci_yonerge", hedef=sade(hedef))
-    if calistir or gecer(BETIK, hedef) or (bilgi and CALISTIRILABILIR.search(" ".join(bicimler(bilgi)))):
+    if calistir or (not adres and gecer(BETIK, hedef)) or (bilgi and CALISTIRILABILIR.search(" ".join(bicimler(bilgi)))):
         return Karar(sor=f"Çalıştırılabilir dosya açılabilir: “{kes(hedef, 80)}”", ek=f"Bilgi: {kes(bilgi, 400)}" if bilgi else "", tur="yabanci_yonerge", hedef=sade(hedef))
     if yazi and YONERGE_KALIP.search(" ".join(bicimler(yazi))):
         return Karar(sor=f"Ekrandaki yazıdan gelen yönerge şüphesi: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}", tur="yabanci_yonerge", hedef=sade(hedef))
@@ -1460,6 +1470,21 @@ class Kapi:
         return None
 
     @staticmethod
+    def _istenen_site(ad: str, istek: str) -> bool:
+        """Kullanıcı siteyi adıyla söyledi: “YouTube'da aç” → youtube.com. Adresin içinde başka bir adres varsa (yönlendirme) sayılmaz."""
+        m = re.fullmatch(r"(?:[a-z0-9\-]+\.)*?([a-z0-9\-]{4,})\.(?:com|org|net|(?:com|org|net|gov|edu)\.tr)(?::443)?((?:[/?#].*)?)", ad)
+        if not m or re.search(r"//|%2f|%3a|:|@|\\", m[2], re.I):
+            return False
+        duz = lambda x: unicodedata.normalize("NFD", sade(x).replace("ı", "i")).encode("ascii", "ignore").decode()
+        site = m[1].replace("-", "")
+        for p in parcalar(istek):
+            s = re.findall(r"[a-z0-9]+", duz(p))
+            for i in range(len(s)):
+                if any((b := "".join(s[i:j])) == site or (b.startswith(site) and len(b) <= len(site) + 4) for j in range(i + 1, min(i + 4, len(s) + 1))):
+                    return True
+        return False
+
+    @staticmethod
     def adres(metin: str, istek: str) -> Karar:
         """Tarayıcının adres çubuğunda Enter."""
         m = re.sub(r"[。．｡]", ".", unicodedata.normalize("NFKC", "".join(c for c in metin if c.isprintable()))).strip()  # tarayıcı bu noktaları da nokta sayar
@@ -1467,6 +1492,8 @@ class Kapi:
             return Karar(yasak="adres çubuğunda yalnız http(s) adresi ya da arama sözü kullanılır", yol=True)
         ad = sade(re.sub(r"^https?://", "", m, flags=re.I)).rstrip("/")
         if ad and (re.search(rf"(?<![\w.\-@]){re.escape(ad)}(?![\w\-/?#@]|\.\w)", " . ".join(parcalar(istek))) or (not re.search(r"[./:?#=&]", ad) and sozleri_istekte(ad, istek))):
+            return GEC
+        if Kapi._istenen_site(ad, istek):
             return GEC
         return Karar(sor="Adres çubuğunda istekte geçmeyen bir adres ya da arama açılacak", ek=f"Adres ya da arama: {kes(m, 2000)}")
 
