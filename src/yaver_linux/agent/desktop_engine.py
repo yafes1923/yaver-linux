@@ -712,32 +712,7 @@ class ModelLineBridge:
         server = self._server_sock
         if server is None:
             return
-        conn: socket.socket | None = None
-        while not self._stop_event.is_set():
-            try:
-                conn, _ = server.accept()
-                break
-            except socket.timeout:
-                continue
-            except OSError:
-                return
-        # Yalnız tek bağlantı kabul edilir: dinleme soketini kapat.
-        try:
-            server.close()
-        except OSError:
-            pass
-        self._server_sock = None
-        if conn is None or self._stop_event.is_set():
-            if conn is not None:
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-            return
-
-        self._client_sock = conn
-        conn.settimeout(0.5)
-
+        # agy, motorun bağlanması beklenmeden açılır: ikisi aynı anda hazırlanır. Motor hiç bağlanmazsa close() onu kapatır.
         if self._can_start_agy is not None:
             ok, reason = self._can_start_agy()
             if not ok:
@@ -769,8 +744,41 @@ class ModelLineBridge:
             return
 
         with self._lock:
-            self._agy_proc = proc
-            self._active_agy = True
+            stopped = self._stop_event.is_set()  # açılırken kapatıldı: close() bu süreci görmedi
+            if not stopped:
+                self._agy_proc = proc
+                self._active_agy = True
+        if stopped:
+            proc.kill()
+            proc.wait()
+            self.close()
+            return
+
+        conn: socket.socket | None = None
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = server.accept()
+                break
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+        # Yalnız tek bağlantı kabul edilir: dinleme soketini kapat.
+        try:
+            server.close()
+        except OSError:
+            pass
+        self._server_sock = None
+        if conn is None or self._stop_event.is_set():
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            return
+
+        self._client_sock = conn
+        conn.settimeout(0.5)
 
         def sock_to_agy() -> None:
             try:
@@ -1201,8 +1209,7 @@ class DesktopEngine:
     def _default_command(self, sock_path: str, model: str, log_dir: str, mode: str, approval_s: float) -> list[str]:
         return [
             sys.executable,
-            "-B",
-            "-m",
+            "-m",  # -B yok: derlenmiş hâli kaynağın yanında durur, her açılışta yeniden derlenmez
             "yk.surec",
             "muhafiz",
             "--model-hatti",
