@@ -249,11 +249,20 @@ class Motor:
             raise Olmadi("yazıda Tab ya da denetim harfi olmaz; her alanı doldur() ile ayrı yaz")
         return m
 
+    def _klavyeyle(self, metin: str, is_: str, **a: Any) -> None:
+        """Yarıda kalan yazı da motorun yazdığıdır: ekranda durması kanıt sayılmaz."""
+        try:
+            self.c.sor(is_, metin=metin, **a)
+        except Hata as h:
+            if "yarıda kaldı" in str(h):
+                self.yazilan.append(metin)
+            raise
+        self.yazilan.append(metin)
+
     def doldur(self, ad: str | int, metin: str) -> None:
         metin = self._duz(metin)
         o = self.ara(ad, lambda o: o.alan)
-        self.c.sor("doldur", b=o.b, p=o.p, metin=metin)
-        self.yazilan.append(metin)
+        self._klavyeyle(metin, "doldur", b=o.b, p=o.p)
         son = time.monotonic() + 4
         while time.monotonic() < son:
             y = self.c.sor("metin", b=o.b, p=o.p)
@@ -329,8 +338,7 @@ class Motor:
         o = self._odakta()
         if e.acilan and not (o and o.alan):
             raise Olmadi("açık bir menü var; harfler menü kısayolu sayılır, yazılmadı")
-        self.c.sor("yaz", metin=metin)
-        self.yazilan.append(metin)
+        self._klavyeyle(metin, "yaz")
 
     def tus(self, *t: str) -> None:
         self._tekrar(lambda: self._tus(*t))
