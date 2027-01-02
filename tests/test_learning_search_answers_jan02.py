@@ -137,6 +137,12 @@ class AnswerShape(unittest.TestCase):
             json.loads(payload)
             self.assertEqual(parse_rich_blocks(f"```{lang}\n{payload}\n```")[0]["type"], lang.removeprefix("yaver-"))
 
+    def test_a_copied_weather_card_keeps_its_temperatures(self):
+        from yaver_linux.controller import Controller
+        card = {"location": "Ankara", "days": [{"day": "Bugün", "condition": "Kapalı", "tempMin": "0,6°", "tempMax": "9,6°"}]}
+        text = Controller._format_structured_block_text("jarvis-weather", json.dumps(card))
+        self.assertIn("- Bugün · Kapalı · 0,6 °C / 9,6 °C", text)
+
 
 if __name__ == "__main__":
     unittest.main()

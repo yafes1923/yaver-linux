@@ -5437,9 +5437,10 @@ class Controller(QObject):
                 if isinstance(d, dict):
                     day_lbl = str(d.get('day') or d.get('date') or '').strip()
                     cond = str(d.get('condition') or d.get('summary') or '').strip()
-                    tmin = d.get('min_c', d.get('temp_min', ''))
-                    tmax = d.get('max_c', d.get('temp_max', ''))
-                    temp_s = f'{tmin} °C / {tmax} °C' if (tmin != '' or tmax != '') else ''
+                    # The card itself says tempMin/tempMax, already written out as "0,6°".
+                    low, high = (next((str(d[k]).strip().rstrip('°').strip() for k in keys if d.get(k) not in (None, '')), '')
+                                 for keys in (('tempMin', 'min_c', 'temp_min'), ('tempMax', 'max_c', 'temp_max')))
+                    temp_s = ' / '.join(f'{t} °C' for t in (low, high) if t)
                     lines.append(' · '.join(filter(None, (f'- {day_lbl}' if day_lbl else '-', cond, temp_s))))
         elif 'chart' in lang:
             unit = str(data.get('unit') or '').strip()
