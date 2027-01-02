@@ -22,8 +22,10 @@ from ..time_format import TURKEY_TZ
 _FRESH_QUERY_RE = re.compile(
     r'(?<!\w)(?:hava(?:\s+durumu)?|fiyat\w*|haber\w*|bug[uü]n|son\s+dakika|'
     r'son\s+geli[sş]me\w*|son\s+s[uü]r[uü]m\w*|en\s+son|son|g[uü]ncel|'
-    r'canl[ıi]|[sş]u\s+an|anl[ıi]k|dolar|euro|alt[ıi]n|kur\w*|borsa|kripto|'
-    r'bitcoin|weather|price\w*|news|today|latest)(?!\w)',
+    r'canl[ıi]|[sş]u\s+an|anl[ıi]k(?!\s+g[oö]r[uü]nt)|dolar|euro|alt[ıi]n|kur(?:u|lar[ıi]?)?|borsa|kripto|'
+    r'bitcoin|deprem\s+(?:mi|oldu)|yeni\s+(?:s[uü]r[uü]m|sezon|versiyon)\w*|en\s+yeni|[sş]imdi|'
+    r'(?:[cç][ıi]kt[ıi]|a[cç][ıi]kland[ıi]|yay[ıi]nland[ıi]|yay[ıi]mland[ıi])\s+m[ıi]|'
+    r'weather|price\w*|news|today|latest)(?!\w)',
     re.IGNORECASE,
 )
 
@@ -185,7 +187,8 @@ class SearchBroker:
             msg = str(exc) if isinstance(exc, ValueError) else 'Yedek arama sunucusuna ağ bağlantısı kurulamadı.'
             if 'okunabilir genel web sonucu döndürmedi' not in msg and 'görsel yedeği bu sürümde desteklenmiyor' not in msg:
                 self.last_searx_error = msg
-                self.searx_retry_after[endpoint] = self.clock() + 60
+                # A server that refuses the request is left alone longer than one that was only slow.
+                self.searx_retry_after[endpoint] = self.clock() + (900 if 'kullanım sınırına ulaşıldı' in msg else 60)
             raise
         self.searx_retry_after.pop(endpoint, None)
         return res

@@ -96,6 +96,22 @@ def _https(url: str) -> str:
 MAX_ORDERED_CALLS = 6
 # A provider that has not answered by then gets company; the first one with results wins.
 HEDGE_AFTER_S = 3.0
+# Değişmeyen bilgi için bellekteki sonucun ömrü; güncel sorular hiç saklanmaz.
+CACHE_S = 600.0
+KEYLESS_NOTE_TR = ("Anahtarsız arama yalnız Vikipedi, haber akışları ve açık resmî kaynakları tarar; bütün web'i taramaz. "
+                   "Fiyat, mağaza, yer ve öneri sorularında yetersiz kalabilir.")
+KEYLESS_EMPTY_TR = ("Anahtarsız arama bu soruya kaynak bulamadı. Ayarlar → İnternet ve konum bölümünden bir arama anahtarı "
+                    "ya da kendi SearXNG adresini eklersen bütün web taranır.")
+
+
+def _on_topic(query: str, hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """News about the subject that was asked; a general question ("bugünkü ekonomi haberleri") keeps them all."""
+    from ..network.keyless_sources import _about, key_terms
+    from ..network.relevance import fold
+    general = re.compile(r"haber\w*|gundem\w*|gelisme\w*|son|dakika|bugun\w*|dun\w*|hafta\w*|onemli|guncel|yeni|news|turkiye\w*|dunya\w*|"
+                         r"ekonomi\w*|piyasa\w*|borsa|teknoloji\w*|bilim\w*|spor\w*|siyaset\w*|linux|saglik|kultur|neler|oldu|var|ozet\w*|basliklar\w*")
+    subject = [t for t in key_terms(query) if not general.fullmatch(fold(t)) and not t.isdigit()]
+    return [h for h in hits if _about(subject, f"{h.get('title')} {h.get('snippet')}")] if subject else hits
 
 
 class WebResearchToolService:
@@ -327,7 +343,7 @@ class WebResearchToolService:
                      endpoint, tuple(flags.items()), max_n, bool(allow_retail))
         if not fresh_q:
             cached_hit = self._search_cache.get(cache_key)
-            if cached_hit and (time.monotonic() - cached_hit[0]) <= 120.0:
+            if cached_hit and (time.monotonic() - cached_hit[0]) <= CACHE_S:
                 return dict(cached_hit[1], cached=True, elapsed_ms=0)
 
         ranked_lists: list[list[dict[str, Any]]] = []
@@ -422,7 +438,58 @@ class WebResearchToolService:
             except Exception:
                 pass
 
-        if not ranked_lists:
+        def _search_public() -> None:
+            """Official open sources and feeds; an extra query is asked only when the one before it found nothing."""
+            nonlocal public_search_attempted
+            public_search_attempted = True
+            from ..network.public_search import search_public_web
+            for q_item in queries_to_run:
+                try:
+                    pub_hits = list(search_public_web(q_item, language=lang_code, kind=search_kind, recent=bool(recent), limit=min(max_n, 8)) or [])
+                except Exception:
+                    continue
+                if pub_hits:
+                    ranked_lists.append(pub_hits)
+                    names = list(dict.fromkeys(str(h.get("provider") or "") for h in pub_hits if h.get("provider")))
+                    used_providers.append("Ücretsiz Resmî/RSS Arama" + (f" ({', '.join(names)})" if names else ""))
+                    return
+
+        def _search_feeds() -> None:
+            """Publisher feeds already built into Yaver."""
+            nonlocal feeds_attempted
+            feeds_attempted = True
+            try:
+                rss_fallback = self.research_news_digest(topic=clean_q, max_items=min(max_n, 8))
+            except Exception:
+                return
+            rss_hits = _on_topic(clean_q, [
+                {
+                    "url": it["url"],
+                    "title": it["title"],
+                    "snippet": it.get("snippet") or "",
+                    "published": it.get("published") or "",
+                    "published_source": "publisher_feed" if it.get("published") else "",
+                    "provider": "RSS",
+                    "search_engine": "rss",
+                }
+                for it in (rss_fallback.get("items") or [] if rss_fallback.get("ok") else []) if it.get("url")
+            ])
+            if rss_hits:
+                ranked_lists.append(rss_hits)
+                if "RSS (doğrulanmış akış)" not in used_providers:
+                    used_providers.append("RSS (doğrulanmış akış)")
+
+        feeds_attempted = False
+        # Without a key and without an own server the open sources come first: the shared public server mostly refuses.
+        keyless = (provider == "searxng" and endpoint in ("", *VERIFIED_PUBLIC_PROVIDERS) and isinstance(self._broker, SearchBroker)
+                   and not callable(self._public_search_fallback))
+        if keyless and not ranked_lists:
+            if search_kind == "news":
+                _search_feeds()
+            if not ranked_lists and not public_search_attempted:
+                _search_public()
+
+        if not ranked_lists and not (cancel_event and cancel_event.is_set()):
             pool = ThreadPoolExecutor(max_workers=min(3, len(queries_to_run)), thread_name_prefix="jarvis-wsearch")
             timed_out = False
             try:
@@ -456,29 +523,8 @@ class WebResearchToolService:
             h.get("published") for lst in ranked_lists for h in lst
         )
         if (not has_any_hits or not has_dated_news) and not (cancel_event and cancel_event.is_set()):
-            if search_kind == "news":
-                try:
-                    rss_fallback = self.research_news_digest(topic=clean_q, max_items=min(max_n, 8))
-                    if rss_fallback.get("ok") and rss_fallback.get("items"):
-                        rss_hits = [
-                            {
-                                "url": it["url"],
-                                "title": it["title"],
-                                "snippet": it.get("snippet") or "",
-                                "published": it.get("published") or "",
-                                "published_source": "publisher_feed" if it.get("published") else "",
-                                "provider": "RSS",
-                                "search_engine": "rss",
-                            }
-                            for it in rss_fallback["items"]
-                            if it.get("url")
-                        ]
-                        if rss_hits:
-                            ranked_lists.append(rss_hits)
-                            if "RSS (doğrulanmış akış)" not in used_providers:
-                                used_providers.append("RSS (doğrulanmış akış)")
-                except Exception:
-                    pass
+            if search_kind == "news" and not feeds_attempted:
+                _search_feeds()
             if not ranked_lists and provider != "searxng" and endpoint:
                 try:
                     fb = _run_one_search(clean_q, prov_override="searxng")
@@ -542,30 +588,18 @@ class WebResearchToolService:
                 and not (cancel_event and cancel_event.is_set())
                 and (callable(self._public_search_fallback) or isinstance(self._broker, SearchBroker))
             ):
-                try:
-                    if callable(self._public_search_fallback):
+                if callable(self._public_search_fallback):
+                    try:
                         pub_hits = list(self._public_search_fallback(clean_q, language=lang_code, limit=min(max_n, 8)) or [])
-                        first_prov = next((str(h.get("provider") or "").strip() for h in pub_hits if isinstance(h, dict) and h.get("provider")), "")
-                        pub_label = first_prov or "Kamusal Arama (ücretsiz yedek)"
-                    else:
-                        from ..network.public_search import search_public_web
-                        pub_hits = list(
-                            search_public_web(
-                                clean_q,
-                                language=lang_code,
-                                kind=search_kind,
-                                recent=bool(recent),
-                                limit=min(max_n, 8),
-                            )
-                            or []
-                        )
-                        pub_label = "Ücretsiz Resmî/RSS Arama"
-                    if pub_hits:
-                        ranked_lists.append(pub_hits)
-                        if pub_label not in used_providers:
-                            used_providers.append(pub_label)
-                except Exception:
-                    pass
+                        if pub_hits:
+                            ranked_lists.append(pub_hits)
+                            pub_label = str(pub_hits[0].get("provider") or "").strip() or "Kamusal Arama (ücretsiz yedek)"
+                            if pub_label not in used_providers:
+                                used_providers.append(pub_label)
+                    except Exception:
+                        pass
+                else:
+                    _search_public()
 
         # Auto-enable retail results for shopping/product/price queries so shopping links aren't filtered out
         effective_allow_retail = bool(allow_retail) or bool(
@@ -575,7 +609,7 @@ class WebResearchToolService:
                 clean_q,
             )
         )
-        merged = rrf_merge(ranked_lists, max_items=max(max_n * 2, 16)) if len(ranked_lists) > 1 else (ranked_lists[0] if ranked_lists else [])
+        merged = rrf_merge(ranked_lists, max_items=max(max_n * 2, 16))
         exp_terms = tuple(cross_lingual_technical_terms(clean_q))
         ranked = score_and_rank_hits(
             clean_q,
@@ -622,11 +656,14 @@ class WebResearchToolService:
                     **{k: str(h[k])[:60] for k in ("item_type", "item_type_label_tr", "official_app_type") if h.get(k)},
                     **({"image_url": str(h["image_url"])[:300]} if str(h.get("image_url") or "").startswith("https://") else {})}
                    if h.get("is_official") is True else {}),
-                "snippet": "" if h.get("from_llm_context") else " ".join(str(h.get("snippet") or "").split())[:260],
+                # Brave allows its extracts only in transient storage. `snippet` is saved with the sources of the chat,
+                # so the extract goes to the model alone, under the name that page readings use.
+                **({"snippet": "", "text_snippet": " ".join(str(h.get("snippet") or h.get("text") or "").split())[:600]}
+                   if h.get("from_llm_context") else {"snippet": " ".join(str(h.get("snippet") or "").split())[:260]}),
             })
 
         if not rows:
-            err_msg = "; ".join(errors[:2]) or "Erişilebilir arama sonucu bulunamadı."
+            err_msg = KEYLESS_EMPTY_TR if keyless else "; ".join(dict.fromkeys(errors[:2])) or "Erişilebilir arama sonucu bulunamadı."
             return {
                 "ok": False,
                 "verified": False,
@@ -649,7 +686,7 @@ class WebResearchToolService:
         lines = [
             f"{r['rank']}. [{r['authority']}] {r['title']} ({r['host']}"
             + (f", yayın: {r['published']}" if r["published"] else ", yayın tarihi: belirtilmemiş")
-            + f")\n   URL: {r['url']}\n   Özet: {r['snippet']}"
+            + f")\n   URL: {r['url']}\n   Özet: {r['snippet'] or r.get('text_snippet', '')}"
             for r in rows
         ]
         wrapped = UntrustedContent.wrap(
@@ -668,6 +705,7 @@ class WebResearchToolService:
             "elapsed_ms": elapsed_ms,
             "result_count": len(rows),
             "results": rows,
+            **({"coverage_note_tr": KEYLESS_NOTE_TR} if keyless else {}),
             "untrusted": wrapped,
             "summary": f"'{clean_q}' için {len(rows)} kaynak bulundu ({', '.join(used_providers) or provider}).",
         }

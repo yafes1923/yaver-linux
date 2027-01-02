@@ -21,6 +21,8 @@ import unicodedata
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from ..presentation import canonical_source_url
+
 
 def _fold(value: str) -> str:
     return "".join(
@@ -77,7 +79,7 @@ _AUTHORITATIVE_TECH_HOSTS = frozenset({
     "docs.kde.org", "kde.org", "invent.kde.org", "userbase.kde.org", "techbase.kde.org",
     "freedesktop.org", "gitlab.freedesktop.org", "wayland.freedesktop.org",
     "pipewire.org", "docs.pipewire.org", "docs.mesa3d.org", "mesa3d.org",
-    "wiki.debian.org", "docs.fedoraproject.org", "wiki.gentoo.org", "help.ubuntu.com",
+    "wiki.debian.org", "sources.debian.org", "packages.debian.org", "docs.fedoraproject.org", "wiki.gentoo.org", "help.ubuntu.com",
     "developer.mozilla.org", "doc.rust-lang.org", "docs.docker.com",
     "support.claude.com", "docs.anthropic.com", "support.google.com",
     "docs.cloud.google.com", "developers.google.com", "platform.openai.com",
@@ -164,6 +166,9 @@ def classify_source_authority(url: str, *, official_domains: tuple[str, ...] = (
 
     if host in _COMMUNITY_FORUM_HOSTS or host.startswith(("discuss.", "forum.", "forums.", "community.")):
         return "community_forum", 0.8
+
+    if host == "doi.org":
+        return "scholarly", 1.8
 
     if "/docs/" in path or "/documentation/" in path or "/manual/" in path or "/wiki/" in path:
         return "docs_path", 1.5
@@ -355,7 +360,8 @@ def rrf_merge(
     for rlist in ranked_lists:
         seen_in_list: set[str] = set()
         for rank_idx, hit in enumerate(rlist, start=1):
-            url = str(hit.get("url") or "").strip()
+            # The same page with a tracking tail, "www." or a closing slash is one source.
+            url = canonical_source_url(hit.get("url") or "") if hit.get("url") else ""
             if not url or url in seen_in_list:
                 continue
             seen_in_list.add(url)
