@@ -219,7 +219,7 @@ class DirectSearch(Keyless):
     def test_a_chosen_provider_and_private_text_are_left_alone(self):
         net = self.serve(wikipedia=wiki(("Ankara", "Başkent.")))
         for more in ({"configured": True}, {"endpoint": "https://arama.ornek.example/search"}, {"force": True}, {"kind": "images"},
-                     {"query": "ali@ornek.example kimdir"}, {"query": "/home/ali/rapor.txt nedir"}):
+                     {"query": "ali@ornek.example kimdir"}, {"query": "/home/test/rapor.txt nedir"}):
             self.assertIsNone(P.open_sources({"query": "Ankara nedir", "endpoint": "", **more}), more)
         self.assertEqual(net.asked, [])
 

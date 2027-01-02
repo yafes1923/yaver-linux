@@ -449,6 +449,7 @@ SurfaceCard {
                 enabled: !backend.busy && !backend.network.busy
                 onClicked: backend.network.setSearchProvider("searxng")
             }
+            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "Anahtar yoksa Vikipedi, haber akışları ve açık resmî kaynaklar kullanılır; bütün web taranmaz." }
             SettingInput { id: searchEndpoint; Layout.fillWidth: true; text: backend.network.searchEndpoint; placeholderText: "Opsiyonel SearXNG sunucusu: https://izinli-arama-sunucusu.example/search"; selectByMouse: true }
             ActionButton { text: "SearXNG adresini kaydet"; enabled: !backend.network.busy; onClicked: backend.network.setSearchEndpoint(searchEndpoint.text) }
 
