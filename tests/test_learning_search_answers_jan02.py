@@ -42,6 +42,21 @@ class RemovedStaysRemoved(unittest.TestCase):
         self.store.set_lesson_state(first["id"], status="disabled")
         self.assertFalse(self.lesson("Raporu yazmadan önce bütün kaynakları sırayla incele.", supersede_contradicting=True)["ok"])
 
+    def test_one_removed_lesson_does_not_silence_the_whole_area(self):
+        area = dict(kind="user_correction", scope_key="web:browser.open_url")
+        for remove in (self.store.delete_lesson, self.store.permanently_delete_lesson, lambda i: self.store.set_lesson_state(i, status="disabled")):
+            first = self.lesson("Haberleri açarken reklamlı siteleri kullanma.", source_origin="user_correction", **area)
+            self.assertTrue(first["ok"], first)
+            remove(first["id"])
+            other = self.lesson("Videoları her zaman tam ekran aç.", source_origin="user_correction", **area)
+            self.assertTrue(other["ok"], other)
+            self.store._conn.execute("DELETE FROM learned_lessons"); self.store._conn.execute("DELETE FROM deleted_tombstones"); self.store._conn.commit()
+        # Kullanıcının yeni sözü, sildiği konuda da dinlenir; kendiliğinden öğrenilen dinlenmez.
+        first = self.lesson("Önce kaynak dosyaları oku, sonra raporu yaz.")
+        self.store.delete_lesson(first["id"])
+        self.assertFalse(self.lesson("Raporu yazmadan önce bütün kaynakları sırayla incele.")["ok"])
+        self.assertTrue(self.lesson("Raporu iki sayfada tut.", source_origin="user_correction")["ok"])
+
     def test_a_deleted_skill_does_not_return(self):
         self.assertTrue(self.skill()["ok"])
         self.assertTrue(self.skills.delete_skill("rapor_yaz"))

@@ -1474,11 +1474,13 @@ class LearningStore:
 
         with self._lock:
             # Anti-resurrection check: if user deleted this exact lesson, NEVER resurrect automatically!
+            # A scope such as "web:browser.open_url" is a whole area, not one subject: there only the same text counts.
+            one_subject = bool(clean_scope) and "." not in clean_scope and not clean_scope.startswith(("domain:", "general:"))
+            in_other_words = one_subject and source_origin not in ("user_direct", "user_correction")
             if source_origin != "user_direct":
                 tomb = self._conn.execute(
-                    # The same subject in other words is the same deleted lesson.
-                    "SELECT content_hash FROM deleted_tombstones WHERE content_hash = ? OR (kind = ? AND scope_key = ? AND scope_key <> '')",
-                    (chash, kind, clean_scope),
+                    "SELECT content_hash FROM deleted_tombstones WHERE content_hash = ? OR (? AND kind = ? AND scope_key = ?)",
+                    (chash, in_other_words, kind, clean_scope),
                 ).fetchone()
                 if tomb is not None:
                     return {"ok": False, "tombstone_blocked": True, "reason": "Kullanıcı tarafından silinen ders diriltilmedi."}
@@ -1492,7 +1494,7 @@ class LearningStore:
                 (kind, clean_scope),
             ).fetchone()
 
-            if (existing is not None and source_origin != "user_direct" and existing["status"] == "disabled"
+            if (existing is not None and in_other_words and existing["status"] == "disabled"
                     and existing["validity_status"] not in ("low_success_disabled", "disproven")):
                 return {"ok": False, "id": existing["id"], "reason": "Kullanıcının kapattığı ders yeni sözlerle yeniden açılmadı."}
             if existing is not None:
