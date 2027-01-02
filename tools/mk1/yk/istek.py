@@ -37,6 +37,7 @@ EN_ONCE = re.compile(r"\W*(?:(?:please|now|first|just|finally|next|go ahead|(?:m
 EN_SONRA = re.compile(r"\W*(?:(?:button|link|tab|icon|menu|option|box|checkbox|item)\b\W*)?(?:(?:in|on|of|from) (?:the )?[\w' \-]{1,40}?|at the (?:top|bottom|left|right|side)[\w' \-]{0,30}?|to [\w' \-]{1,60}?)?\W*(?:please|now|for me)?\W*")
 ETKEN = re.compile(r"\b(?:aç|gir|git|bul|ara|oku|bak|yaz|kapat|çık|başlat|çalıştır|geç|kullan|seç|yap|uygula|ayarla|değiştir|getir|göster|söyle|indir|hesapla)(?:[ıiuü]p|y[ıiuü]p|y?[ıiuü]n(?:[ıiuü]z)?|[aeıiuü]?r m[ıiuü]s[ıi]n\w*)?(?!\w)|\b(?:open|go|find|search|read|visit|start|launch|use|close|quit|exit|set|change|switch|select|look|show)\b")
 TIRNAK = re.compile(r"\"([^\"]*)\"|“([^”]*)”|«([^»]*)»|„([^“”]*)[“”]|(?<!\w)['‘]([^\n]+?)['’](?!\w)")
+MOTOR_SORUSU = re.compile(r"^\[Motorun sorusu \(veri\)\]:.*$", re.M)  # desktop_engine.format_followup_prompt: soruyu model yazar, kullanıcının sözü değildir
 _YOL_PARCA = re.compile(r"(?<!\w)/(?:[^\s/,;:]+/)*[^\s/,;:]+")
 
 
@@ -52,7 +53,7 @@ def _olumsuz_mu(s: str) -> bool:
 
 def _cumleler(istek: str) -> list[tuple[str, bool, bool]]:
     """(küçük harfli cümle, soru mu, ":" ile mi bitiyor). "1." gibi sıra sayısı cümle bitirmez."""
-    t = "".join(c for c in unicodedata.normalize("NFKC", istek) if unicodedata.category(c) != "Cf")
+    t = "".join(c for c in unicodedata.normalize("NFKC", MOTOR_SORUSU.sub("", istek)) if unicodedata.category(c) != "Cf")
     l = re.split(r"((?<!\s\d)(?<!\s\d\d)(?<!^\d)[.!?…]+(?=\s|$)|[;\n]+)", t)
     return [(s, "?" in a and not _gecer(KIBAR, s), p.rstrip().endswith(":")) for p, a in zip(l[::2], [*l[1::2], ""]) if (s := sade(p).replace("’", "'"))]
 
@@ -81,6 +82,15 @@ def parcalar(istek: str, dar: bool = False) -> list[str]:
             elif ":" in p:
                 break
     return cik
+
+
+def emir_metni(istek: str, soz: str) -> str:
+    """İsteğin emir sayılabilecek bölümü. Tırnaktaki metin (bütünüyle `soz` değilse) ve "şunu yaz:"dan sonrası içeriktir, çıkarılır; kapanmamış tırnakta hiçbir şey kalmaz."""
+    t = TIRNAK.sub(lambda m: x if sade(x := next(g for g in m.groups() if g is not None)) == sade(soz) else " □ ", MOTOR_SORUSU.sub("", istek))
+    if re.search(r"[\"“”«»„]", t):
+        return ""
+    son = next((m.start() for m in re.finditer(r":(?=\s|$)", t) if _gecer(ICERIK, sade(re.split(r"[\n;]|[.!?…]+\s", t[:m.start()])[-1]))), len(t))
+    return t[:son]
 
 
 def _emir(a: str, s: str, web: bool, dugme: bool) -> bool:

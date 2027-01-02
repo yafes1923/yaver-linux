@@ -223,7 +223,7 @@ def format_followup_prompt(initial_request: str, question: str, user_reply: str)
     """Motor 'sordu' sonrası ilk istek + işaretli motor sorusu + kullanıcı yanıtını birleştirir."""
     return (
         f"İlk kullanıcı isteği: {str(initial_request or '').strip()}\n"
-        f"[Motorun sorusu (veri)]: {str(question or '').strip()}\n"
+        f"[Motorun sorusu (veri)]: {' '.join(str(question or '').split())}\n"  # tek satır: MK v1 bu satırı kullanıcının sözü saymaz (istek.py)
         f"Kullanıcının yanıtı: {str(user_reply or '').strip()}"
     )
 

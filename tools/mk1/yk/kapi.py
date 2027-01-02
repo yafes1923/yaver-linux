@@ -3,17 +3,18 @@ Varsayılan sormaktır: iş yalnız zararsız olduğu bilinen bir durumsa ya da 
 `Karar.sor` günlüğe de girer, bu yüzden yazılan metin taşımaz; metin `Karar.ek`tedir ve yalnız kullanıcıya gösterilir."""
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 from urllib.parse import unquote
 
 from .goz import ETKIN, GORUNUR, ISARETLI, SECILI, TUR, VAR, YAZILIR, Ekran, Oge, gizli, sade, tarayici
 from .pencere import AYRAC
 from .hakem import olumsuz_baglam_var
-from .istek import EK, anildi, istendi, parcalar, sozleri_istekte
+from .istek import EK, anildi, emir_metni, istendi, parcalar, sozleri_istekte
 
 TEHLIKE = re.compile(
     r"\b(sil|siler\w*|silin(?!dir)\w*|silme\w*|silecek\w*|kaldır\w*|çöp\w*|boşalt\w*|temizle\w*|sıfırla\w*|biçimlendir\w*|yok e[td]\w*|"
@@ -627,7 +628,27 @@ def _uc_hedefler_istekte(hedefler: list[str], istek: str) -> bool:
     return True
 
 
+ISTEM = re.compile(r"^(?!.*(?:\?|y/n|e/h|\by/|\be/)).*(?:(?:^|[^\d])[$#❯➜»λ]|[^\d\s]%)\s*$", re.I)  # kabuk satırının sonu; soru soran satır değildir
+UC_BASKASI = UC_SARMALAYICI | {"sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "eval", "exec", "source", "."}  # asıl işi başka bir komut yapar
+_UC_ONCE = re.compile(r"(?:^|[\n\"“”'‘’`«»,;:(.!?]|\b(?:terminal\w*|uçbirim\w*|konsol\w*|komut\w*|burada|orada|içinde|ve|sonra|ardından|önce|şimdi|lütfen|şunu|run|execute|and|then|please))\s*$", re.I)
+_UC_SONRA = re.compile(r"\s*(?:$|[\n\"“”'‘’`«»,;)!?]|\.(?:\s|$)|(?:komut|çalıştır|yürüt|diye|command|ve|and|then|in the)(?!\w*[=/\-])\w*)", re.I)
+_UC_EMIR = re.compile(r"\b(?:çalıştır|yürüt|terminal|uçbirim|konsol|komut|run|execute|shell)\w*")
+
+
+def _komut_istendi(komut: str, istek: str) -> bool:
+    """Kullanıcı bu komutu harfi harfine kendisi yazıp çalıştırılmasını istedi mi. Kısaltılmış ya da başı atılmış komut sayılmaz: "npm publish --dry-run" istendi, "npm publish" istenmedi."""
+    ham, k = emir_metni(istek, komut), sade(komut)
+    if not any(_UC_ONCE.search(ham[:m.start()]) and _UC_SONRA.match(ham[m.end():]) for m in re.finditer(re.escape(komut), ham)):
+        return False
+    return any(k in p and _UC_EMIR.search(p.replace(k, " ")) for p in parcalar(ham))
+
+
 def uc_komut_karar(komut: str, istek: str) -> Karar:
+    k = _uc_komut_karar(komut, istek)  # onay yalnız bu komut içindir: "rm a.txt" için verilen evet "rm -r Belgeler"e geçmez. Komutun kendisi günlüğe girmez
+    return replace(k, hedef=f"{k.hedef} #{hashlib.sha256(komut.strip().encode('utf-8', 'replace')).hexdigest()[:12]}") if k.sor else k
+
+
+def _uc_komut_karar(komut: str, istek: str) -> Karar:
     """Uçbirim komutunu izin listesiyle değerlendirir (tam kipi):
     - Tüm parçalar salt okursa -> GEC (a)
     - Yıkıcı/yetkili ise -> kritik_* (c)
@@ -677,6 +698,8 @@ def uc_komut_karar(komut: str, istek: str) -> Karar:
             return k
 
     # 4. Kullanıcı komutu/eylemi ve hedefleri açıkça istediyse geç (a)
+    if len(parca_l) == 1 and not parca_l[0][1] and os.path.basename(parca_l[0][0][0]) not in UC_BASKASI and _komut_istendi(komut.strip(), istek):
+        return GEC
     hepsi_istendi = True
     for argv, cikislar in parca_l:
         if _parca_salt_okur(argv, cikislar):
@@ -729,6 +752,35 @@ def _uzerine_istendi(hedef: str, istek: str) -> bool:
         return False
     ad = os.path.basename(hedef.rstrip("/")) if "/" in hedef else hedef
     return not ad or anildi(ad, istek) or _secim_istekte(ad, istek)
+
+
+_FIIL_EKI = r"(?:y?[ıiuü]p|y?[ıiuü]n(?:[ıiuü]z)?|[aeıiuü]?r m[ıiuü]s[ıiuü]n\w*|[ae]l[ıi]m|s[ae]n[ae]|y?[ae]bilir m[ıi]s[ıi]n\w*)?(?!\w)"
+YAZMA_FIILI = re.compile(rf"\b(?:(?P<tr>kayde[td]|oluştur|adlandır|hazırla|düzenle|dönüştür|değiştir){_FIIL_EKI}|(?P<yaz>yaz){_FIIL_EKI}|(?P<en>save|create|rename|edit|make|write)\b)")
+ACMA_FIILI = re.compile(rf"\b(?:(?P<tr>aç){_FIIL_EKI}|(?P<yaz>(?!))|(?P<en>open)\b)")
+
+
+def _betik_istendi(yol: str, istek: str, ac: bool = False) -> bool:
+    """Kullanıcı bu betiğin kaydedilmesini (`ac`: düzenleyicide açılmasını) adıyla, harfi harfine istedi mi. Ad, eylemin kendi dosyası olmalı: "kur.sh indir, not.txt olarak kaydet" kur.sh'ye izin değildir. Kuşkuda False: sorulur."""
+    ad, tam = sade(os.path.basename(yol)), sade(yol)
+    ham = emir_metni(istek, os.path.basename(yol))
+    sozler = [x.rstrip(".!?") for x in re.findall(r"[^\s'‘’`,;:()\[\]□]+", ham)]
+    aynen = any(x == os.path.basename(yol) or "/" in x and (os.path.expanduser(x) == yol or yol.endswith("/" + x)) for x in sozler)  # büyük küçük harfiyle
+    if not aynen or _ad_dislandi(ad, istek):
+        return False
+
+    def bu(t: str) -> bool:
+        if "/" not in t:
+            return t == ad and not re.search(r"/s?bin/", tam)  # komut klasörü ancak yolu da yazıldıysa
+        t = sade(os.path.normpath(os.path.expanduser(t)))
+        return t == tam if t.startswith("/") else tam.endswith("/" + t)
+    for p in parcalar(ham):
+        l = [(m.start(), m[0]) for m in re.finditer(r"[^\s'‘’`,;:()\[\]□]+", p) if re.search(r"[^./]\.[a-z0-9]{1,12}$", m[0])]
+        for f in (x for k in ((YAZMA_FIILI, ACMA_FIILI) if ac else (YAZMA_FIILI,)) for x in k.finditer(p)):
+            once, sonra = [t for i, t in l if i < f.start()][::-1], [t for i, t in l if i > f.start()]
+            hedef = next(iter([*sonra, *once] if f["en"] else [*once, *sonra]), "")
+            if hedef and bu(hedef) and not (f["yaz"] and len({t for _i, t in l}) > 1):  # "not.txt'ye kur.sh yaz": içerik olabilir
+                return True
+    return False
 
 
 def _hedef_yol_adaylari(r: Ortam | None, ek: str = "") -> list[str]:
@@ -1211,7 +1263,7 @@ class Kapi:
             return Karar(yasak="satır, dosyanın adı üstünden açılır: bu hücre adı taşımıyor ya da öge gösterilen klasörde değil; adına bas ya da tam yolu yaz", yol=True)
         if r.ad_bos and o.rol in (43, 62, 129) and (KAYDET.search(sade(o.ad)) or re.match(r"(aç|open)\b", sade(o.ad))) and not k.yasak:
             return self.BOS
-        if not k.yasak and r.kutuda and not o.alan and o.rol not in SATIR and not re.match(r"(iptal|vazgeç|cancel)$", sade(o.ad)) and (y := self.yollar(r)) and (y.yasak or not k.sor):
+        if not k.yasak and r.kutuda and not o.alan and o.rol not in SATIR and not re.match(r"(iptal|vazgeç|cancel)$", sade(o.ad)) and (y := self.yollar(r, istek=istek, w=o.pencere)) and (y.yasak or not k.sor):
             return y
         return k
 
@@ -1275,7 +1327,7 @@ class Kapi:
                 return Karar(sor=f"Pencerenin hangi klasörü gösterdiği okunamadı; açılacak öge başka yere giden bir bağ olabilir: “{goster}”")
             if r.kutuda and kez > 1 and (n := self._kutuda("tamam", r, istek)):  # kutudaki listede çift tık ve Enter, kutuyu onaylar
                 return n if isinstance(n, Karar) else Karar(sor=f"“{goster}” ile kutu onaylanacak: {n}")
-            return (self.yollar(r) if r.kutuda and kez > 1 else None) or GEC
+            return (self.yollar(r, istek=istek, w=o.pencere) if r.kutuda and kez > 1 else None) or GEC
         if o.web and (kez > 1 or sag):
             return GEC if self.tam else Karar(sor=f"Sayfada çift ya da sağ tık yapılacak: “{goster}”")
         if ad == "at" or (self.tam and any(ATMA.match(b) for b in bicimler(asil))):
@@ -1423,8 +1475,8 @@ class Kapi:
         return any(u in pencere["sinif"].casefold() for u in UCBIRIM) or (alan is not None and alan.rol == 60)
 
     @staticmethod
-    def yol(metin: str, kutuda: bool = False, taban: str = "") -> Karar | None:
-        """Kaydetme/açma kutusuna ya da adres yerine yazılan dosya yolu: gizli dosyalar yasak, açılışta kendiliğinden çalışan yerler sorulur. `taban`: göreli adın ekleneceği klasör."""
+    def yol(metin: str, kutuda: bool = False, taban: str = "", istek: str = "", ac: bool = False) -> Karar | None:
+        """Kaydetme/açma kutusuna ya da adres yerine yazılan dosya yolu: gizli dosyalar yasak, açılışta kendiliğinden çalışan yerler sorulur. `taban`: göreli adın ekleneceği klasör. `istek`: verilirse, kullanıcının adıyla istediği betik sorulmaz; gizli, sistem ve bağ yolları yine sorulur."""
         m = metin.strip()
         if "\n" in m or not (kutuda or re.match(r"file:|~|/|\.{1,2}/|\$", m, re.I) or ("/" in m and " " not in m)):
             return None
@@ -1433,7 +1485,7 @@ class Kapi:
         if kutuda and '"' in m and (cok := re.findall(r'"([^"]*)"', m)) != [m[1:-1]]:  # KDE penceresi "a" "b" yazısını iki ayrı dosya sayar
             if taban and (m.count('"') % 2 or "\\" in m or re.sub(r'"[^"]*"', "", m).strip()):
                 return Karar(yasak="ad alanındaki tırnaklar anlaşılmadı; tek dosyanın adını tırnaksız yaz", yol=True)
-            l = [k for x in (*cok, m.replace('"', " ")) if x.strip() and (k := Kapi.yol(x, True, taban))]
+            l = [k for x in (*cok, m.replace('"', " ")) if x.strip() and (k := Kapi.yol(x, True, taban, istek, ac))]
             return next((k for k in l if k.yasak), l[0] if l else None)
         a = unquote(re.sub(r"^file:(//[^/]*)?", "", m, flags=re.I)) if re.match(r"file:", m, re.I) else m
         l = [m, a, os.path.normpath(a), os.path.normpath(a.strip("\"' "))]
@@ -1465,6 +1517,8 @@ class Kapi:
         if kutuda and not g.startswith("/") and "/" in c:
             return Karar(yasak="göreli yolun hangi klasörden başladığı bilinmiyor; tam yolu yaz", yol=True)
         if any(KALICI.search(x) for x in l) or (kutuda and any(gecer(BETIK, x) for x in l)):
+            if istek and kok == g and not any(KALICI.search(x) for x in l) and _betik_istendi(os.path.normpath(g), istek, ac):
+                return None
             hedef_yol = os.path.normpath(g) if g.startswith("/") else sade(m)
             return Karar(sor="Gizli, sistem ya da çalıştırılabilir bir dosya yolu", ek=f"Yol ya da ad: {kes(m, 1000)}", tur="sistem_yetki" if any(KALICI.search(x) for x in l) else "yabanci_yonerge", hedef=hedef_yol)
         return None
@@ -1530,7 +1584,7 @@ class Kapi:
             k = self.bas(odak, r, istek, kez=2 if odak.rol in SATIR else 1)  # Enter ve boşluk, odaktaki ögeye basmaktır
             if k.sor or k.yasak or bosluk or (odak.rol in DUGME and odak.rol not in (*TIKLI, 88)):
                 return k
-            return (self._onaylanan(r, istek) if r.kutuda else self._varsayilan(r, istek)) or GEC  # işaret kutusu ve satır Enter'ı almaz, kutunun varsayılan düğmesine gider
+            return (self._onaylanan(r, istek, w=w) if r.kutuda else self._varsayilan(r, istek)) or GEC  # işaret kutusu ve satır Enter'ı almaz, kutunun varsayılan düğmesine gider
         if odak.rol not in TUR and not odak.alan:
             return GEC if self.tam else Karar(sor=f"Türü tanınmayan bir öge üstünde Enter ya da boşluğa basılacak ({odak.rol})")
         if not odak.alan and ((k := self.bas(odak, r, istek)).sor or k.yasak):
@@ -1547,7 +1601,7 @@ class Kapi:
         tazele = {"yeniden yükle", "reload"} if r.taban and any(KAYDET.search(sade(q.ad)) or re.match(r"(aç|open)\b", sade(q.ad)) for q in r.varsayilan) else set()  # dosya penceresinin klasörü tazeleyen düğmesi; Enter'ın çalıştıracağı belli
         if not self.tam and (m := next((x for x in r.dugmeler if sade(x) not in tazele and (gecer(TEHLIKE, x) or gecer(ODEME, x) or sade(x) == "at")), "")):
             return Karar(sor=f"Enter bu düğmeyi çalıştırabilir: “{kes(m, 80)}”")
-        if r.kutuda and (k := self._onaylanan(r, istek, icerik)):
+        if r.kutuda and (k := self._onaylanan(r, istek, icerik, w)):
             return k
         if not self.tam and not r.tam:
             return Karar(sor="Ekran tam okunamadı; Enter ya da boşluğa basılacak")
@@ -1561,9 +1615,9 @@ class Kapi:
             return self._varsayilan(r, istek) or GEC
         return GEC if self.tam else Karar(sor=f"“{kes(odak.adi, 60)}” alanında Enter’ın ne yapacağı bilinmiyor")
 
-    def _onaylanan(self, r: Ortam, istek: str, icerik: str = "") -> Karar | None:
+    def _onaylanan(self, r: Ortam, istek: str, icerik: str = "", w: dict[str, Any] | None = None) -> Karar | None:
         """Enter'ın kutuyu onaylaması."""
-        if (k := self.yollar(r, icerik)) and k.yasak:  # yasak, sorudan önce gelir
+        if (k := self.yollar(r, icerik, istek, w)) and k.yasak:  # yasak, sorudan önce gelir
             return k
         v = self._varsayilan(r, istek)
         if v and v.yasak:
@@ -1581,9 +1635,13 @@ class Kapi:
             return Karar(sor=f"Enter “{kes(x[0].ad or x[0].ipucu, 80)}” düğmesini çalıştırabilir: {x[1].sor}", ek=x[1].ek)
         return None
 
-    def yollar(self, r: Ortam, ek: str = "") -> Karar | None:
+    def _betik(self, istek: str, w: dict[str, Any] | None) -> dict[str, Any]:
+        """Betik adı sorusunda kullanıcının isteğine bakılsın mı; yalnız tam kipinde. Düzenleyicide açmak çalıştırmak değildir."""
+        return {"istek": istek if self.tam else "", "ac": any(x in (w or {}).get("sinif", "").casefold() for x in DUZENLEYICI)}
+
+    def yollar(self, r: Ortam, ek: str = "", istek: str = "", w: dict[str, Any] | None = None) -> Karar | None:
         """Kutudaki alanlarda duran dosya yolları (başka yoldan, örneğin yapıştırılarak girmiş olabilir)."""
-        l = [k for m in (*[m for _a, m in r.alanlar], ek) if m and (k := self.yol(m, True, r.taban))]
+        l = [k for m in (*[m for _a, m in r.alanlar], ek) if m and (k := self.yol(m, True, r.taban, **self._betik(istek, w)))]
         if not l and r.belirsiz and (x := next((m for m in (*[m for _a, m in r.alanlar], ek) if m and m.strip() and not re.match(r"[/~]", m.strip())), "")):
             return Karar(sor="Pencerenin hangi klasörü gösterdiği okunamadı; yazılan ad başka yere giden bir bağ olabilir", ek=f"Ad: {kes(x, 300)}")
         return next((k for k in l if k.yasak), l[0] if l else None)
@@ -1613,17 +1671,21 @@ class Kapi:
             return Karar(sor="Kart numarası olabilecek uzun bir sayı parça parça yazılıyor", ek=f"Yazılacak: {kes(metin, 60)}{AYRAC}Alanda duran: {kes(once, 60)}")
         if n := self.yasakli(sonuc):
             return Karar(yasak=n)
-        if any(x in s for x in YAZILIM) and alan is not None and re.search(r"terminal|uçbirim|console|konsol|shell|bash|zsh|fish|repl|output|debug", sade(alan.adi)):
-            return Karar(sor="Geliştirme programının uçbirimine yazılacak; çalışan program bunu hemen işleyebilir", ek=f"Yazılacak: {kes(metin, 3000)}")
         if any(x in s for x in YAZILIM) and (YIKICI.search(sonuc) or KIMLIK.search(sonuc)):
             return Karar(yasak="disk, giriş atlatma ya da kimlik dosyası komutu yazılmaz")
+        if any(x in s for x in YAZILIM) and alan is not None and re.search(r"terminal|uçbirim|console|konsol|shell|bash|zsh|fish|repl|output|debug", sade(alan.adi)):
+            if self.tam and (k := self._ide_ucbirimi(alan, metin.rstrip("\n"), istek)):
+                return k
+            return Karar(sor="Geliştirme programının uçbirimine yazılacak; çalışan program bunu hemen işleyebilir", ek=f"Yazılacak: {kes(metin, 3000)}")
         if r.kutuda and "\n" in metin[:-1]:  # her satır sonu ayrı bir Enter'dır; yalnız biri değerlendirilebilir
             return Karar(yasak="kutuda tek seferde en çok bir Enter; metni ve Enter'ı ayrı yaz", yol=True)
         if adlandir is not None and yazi_alani and "dolphin" in s and not r.kutuda and "\n" not in metin.rstrip("\n"):  # ad kutusu ağaçta görünüyorsa
-            return self.yol(sonuc, True) or GEC
+            return self.yol(sonuc, True, **self._betik(istek, None)) or GEC
         if not yazi_alani and "dolphin" in s and alan is not None and alan.rol == 32 and not r.kutuda and "\n" not in metin.rstrip("\n") and (adlandir is not None or "\n" not in metin):  # ad kutusu ya da harfle dosya arama; Enter'lı arama açar, o aşağıda
             tum = (adlandir or "") + metin  # ad parça parça da yazılabilir; eski ad silinmeden de
             k = self.yol(tum, True) or (self.yol(alan.ad + tum, True) if adlandir is not None else None)
+            if self.tam and adlandir is not None and k and not k.yasak and k.tur == "yabanci_yonerge" and _betik_istendi(tum, istek):
+                k = None
             b = self.bas(alan, r, istek, kez=2)  # ad kutusu açılmadıysa (salt okunur klasör) Enter satırı açar
             if b.yasak or (k and k.yasak):
                 return b if b.yasak else k
@@ -1634,7 +1696,7 @@ class Kapi:
                     return Karar(yasak="klavye odağı bir yazı alanında değil; önce yeni belge aç ya da yazı alanına odaklan", yol=True)
                 return Karar(sor="Klavye odağı bir yazı alanında değil; harfler kısayol sayılabilir", ek=f"Yazılacak: {kes(metin, 300)}")
             return self.enter(w, alan, r, istek)
-        if not alan.web and (k := self.yol(sonuc, r.kutuda, r.taban)) and (k.yasak or not (tarayici(w) and metin.endswith("\n"))):  # adres çubuğunun kendi kuralı enter()dedir
+        if not alan.web and (k := self.yol(sonuc, r.kutuda, r.taban, **self._betik(istek if r.kutuda else "", w))) and (k.yasak or not (tarayici(w) and metin.endswith("\n"))):  # adres çubuğunun kendi kuralı enter()dedir
             return k
         govde, son = metin.rstrip("\n"), metin.endswith("\n")
         if not self.tam and "\n" in metin[:-1] and (alan.web or not any(x in s for x in DUZENLEYICI)):
@@ -1646,6 +1708,16 @@ class Kapi:
             k = next((x for x in (k, self.adres(govde, istek)) if x.yasak), None) or next((x for x in (k, self.adres(govde, istek)) if x.sor), GEC)
             k = Karar(k.sor, k.yasak, f"Yazılacak: {kes(govde, 3000)}{AYRAC}Alanda duran: {kes(once, 3000)}" if k.sor else "", k.yol)
         return k
+
+    @staticmethod
+    def _ide_ucbirimi(alan: Oge, komut: str, istek: str) -> Karar | None:
+        """tam kipinde geliştirme programının uçbirimi. Boş kabuk satırı görünüyorsa Konsole'deki kurallar; görünmüyorsa (VS Code içini bildirmez) yalnız kullanıcının harfi harfine yazdığı komut geçer. Gerisi sorulur."""
+        k = uc_komut_karar(komut, istek)
+        if k.sor:
+            return k
+        satir = next((x for x in reversed((alan.metin or "").splitlines()) if x.strip()), "")
+        bos = alan.metin is not None and not alan.metin.strip()
+        return GEC if k == GEC and (ISTEM.search(satir) if satir else bos and _komut_istendi(komut.strip(), istek)) else None
 
     BOS = Karar(yasak="ad alanı boş; dosyanın adını doldur() ile yaz", yol=True)
     ADRES = Karar(yasak="dosya penceresinin klasör adresine yazılmaz; ad alanına doldur() ile tam yolu yaz", yol=True)

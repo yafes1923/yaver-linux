@@ -18,7 +18,7 @@ from .defter import Defter, ozet
 from .goz import GORUNUR, ODAKTA, SECILI, TUR, Ekran, Goz, Oge, gizli, sade, tam_gecer, tarayici
 from .hakem import Hakem
 from .istek import anildi, parcalar
-from .kapi import ADRES, BELGE, BETIK, CALISTIRILABILIR, COK_SATIR, DUGME, DUZENLEYICI, GEZEN, ISTENMEDI, KALICI, KAYDET, KIMLIK, SATIR, SOHBET, YAZILIM, YONETICI, UC_ZARARSIZ, YIKICI, Kapi, Karar, Ortam, ayrinti, bicimler, kes, kritik_kalici_silme, kritik_sistem_yetki, kritik_veri_sizintisi, kritik_yabanci_yonerge, masaustu, ortam, risk, secim, tuslar, uc_komut_karar, yazilir
+from .kapi import ADRES, BELGE, BETIK, CALISTIRILABILIR, COK_SATIR, DUGME, DUZENLEYICI, GEZEN, ISTEM, ISTENMEDI, KALICI, KAYDET, KIMLIK, SATIR, SOHBET, YAZILIM, YONETICI, UC_ZARARSIZ, YIKICI, Kapi, Karar, Ortam, ayrinti, bicimler, kes, kritik_kalici_silme, kritik_sistem_yetki, kritik_veri_sizintisi, kritik_yabanci_yonerge, masaustu, ortam, risk, secim, tuslar, uc_komut_karar, yazilir
 from .hat import Bozuk
 from .pencere import AYRAC, soru as soru_yap
 from .programlar import Programlar
@@ -106,9 +106,6 @@ def yasak_listesi(dosya: Path | str | None) -> Callable[[str], str]:
         n = f"yasak listesi okunamadı ({type(e).__name__}); hiçbir iş yapılmaz"
         return lambda _m: n
     return lambda m: next((f"kullanıcının yasak listesinde: “{y}”" for y in l if y and tam_gecer(y, sade(m))), "")
-
-
-ISTEM = re.compile(r"^(?!.*(?:\?|y/n|e/h|\by/|\be/)).*(?:(?:^|[^\d])[$#❯➜»λ]|[^\d\s]%)\s*$", re.I)  # kabuk satırının sonu; soru soran satır değildir
 
 
 def saat() -> float:
