@@ -7,18 +7,22 @@ Exa, Tavily) are absent and no local/configured SearXNG instance is reachable.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import html
 import json
 import re
+import time
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
+from ..presentation import canonical_source_url
 from ..time_format import TURKEY_TZ
+from . import keyless_sources as keyless
+from .search import is_fresh_query
 from .ssrf import is_blocked_metadata_host, is_blocked_non_global_ip, parse_ip_any_form
 
 
@@ -554,10 +558,12 @@ def search_github_official(
     timeout: float = 6.0,
 ) -> list[dict[str, Any]]:
     """Query GitHub's official public repository search API (unauthenticated read-only)."""
-    q = " ".join(str(query or "").split())
+    # GitHub requires every word, so only the subject is sent; its own order is by relevance, not by last push.
+    skip = {"github", "repo", "repositor", "acik", "kaynak", "kaynakli", "open", "source", "proje", "projesi", "projeleri", "release", "notes", "surum", "notlari"}
+    q = " ".join([t for t in keyless.key_terms(query) if keyless.fold(t) not in skip][:5])
     if len(q) < 2:
         return []
-    url = f"https://api.github.com/search/repositories?{urlencode({'q': q, 'sort': 'updated', 'per_page': max(1, min(6, limit))})}"
+    url = f"https://api.github.com/search/repositories?{urlencode({'q': q, 'per_page': max(1, min(6, limit))})}"
     data = json.loads(
         _http_get_bytes(url, timeout=timeout, accept="application/vnd.github+json").decode("utf-8", "replace")
     )
@@ -593,8 +599,8 @@ def search_arch_packages_official(
 ) -> list[dict[str, Any]]:
     """Query Arch Linux's official public package search JSON API."""
     tokens = [
-        t for t in re.findall(r"[A-Za-z0-9._+-]{2,}", str(query or ""))
-        if t.casefold() not in {"arch", "linux", "cachyos", "pacman", "paket", "paketi", "package", "son", "sürüm", "surum", "güncel", "guncel"}
+        t for t in keyless.key_terms(query) if re.fullmatch(r"[A-Za-z0-9._+-]{2,}", t)
+        and not re.fullmatch(r"arch|linux|cachyos|pacman|paket\w*|package|son|surum\w*|guncel|yeni\w*|depo\w*", keyless.fold(t))
     ]
     if not tokens:
         return []
@@ -634,49 +640,42 @@ def search_wikipedia_official(
     limit: int = 4,
     timeout: float = 6.0,
 ) -> list[dict[str, Any]]:
-    """Query Wikimedia's official OpenSearch/Query API as a factual reference fallback."""
-    lang = "tr" if str(language or "").lower().startswith("tr") else "en"
-    q = " ".join(str(query or "").split())
-    if len(q) < 2:
-        return []
-    url = (
-        f"https://{lang}.wikipedia.org/w/api.php?"
-        + urlencode({
-            "action": "query",
-            "list": "search",
-            "srsearch": q,
-            "srlimit": max(1, min(6, int(limit or 4))),
-            "format": "json",
-            "utf8": "1",
-        })
-    )
-    data = json.loads(_http_get_bytes(url, timeout=timeout, accept="application/json").decode("utf-8", "replace"))
-    hits: list[dict[str, Any]] = []
-    for it in ((data.get("query") or {}).get("search") or [])[:limit]:
-        title = str(it.get("title") or "").strip()
-        if not title:
-            continue
-        page_url = f"https://{lang}.wikipedia.org/wiki/{quote(title.replace(' ', '_'))}"
-        hits.append({
-            "title": f"{title} — Vikipedi" if lang == "tr" else f"{title} — Wikipedia",
-            "url": page_url,
-            "target_url": page_url,
-            "snippet": _clean_text(it.get("snippet") or "", 240),
-            "published": str(it.get("timestamp") or "").strip(),
-            "published_source": "official_api" if it.get("timestamp") else "",
-            "provider": "Wikipedia (Resmî API)",
-            "search_engine": "official_api",
-            "content_kind": "web",
-            "is_official": True,
-        })
-    return hits
+    """Encyclopedia articles through Wikimedia's official API."""
+    return keyless.search_wikipedia(query, language=language, limit=limit, timeout=timeout)
 
 
-def _canonical_url_key(url: str) -> str:
-    p = urlsplit(str(url or "").strip())
-    host = (p.hostname or "").casefold().removeprefix("www.")
-    path = (p.path or "/").rstrip("/") or "/"
-    return f"{host}{path}"
+# Vikipedi'nin yanıtlayamayacağı, açık bir kaynağı da olmayan sorular: bunlarda ilgisiz madde göstermek yanıltır.
+_NEEDS_FULL_WEB_RE = re.compile(
+    r"\b(?:fiyat\w*|kac\s+(?:tl|lira|para)|satin\s+al\w*|nereden\s+al\w*|en\s+(?:iyi|ucuz)|oner\w*|tavsiye\w*|yakinimda\w*|"
+    r"restoran\w*|otel\w*|bilet\w*|indirim\w*|kampanya\w*|inceleme\w*|yorumlari)\b")
+GRACE_S = 1.5
+
+
+def _gather(tasks: list[tuple[int, str, Any]], timeout: float) -> list[tuple[int, list[dict[str, Any]]]]:
+    """Ask every source at once. After the first hits only a source that holds the answer itself (0) is waited for."""
+    buckets: list[tuple[int, list[dict[str, Any]]]] = []
+    pool = ThreadPoolExecutor(max_workers=max(1, len(tasks)), thread_name_prefix="jarvis-pubsearch")
+    try:
+        running = {pool.submit(fn): prio for prio, _name, fn in tasks}
+        end = time.monotonic() + timeout + 2.5
+        enough = None
+        while running:
+            until = end if enough is None or 0 in running.values() else min(end, enough)
+            done, _ = wait(running, timeout=max(0.0, until - time.monotonic()), return_when=FIRST_COMPLETED)
+            if not done:
+                break
+            for fut in done:
+                prio = running.pop(fut)
+                try:
+                    hits = list(fut.result() or [])
+                except Exception:
+                    continue
+                if hits:
+                    buckets.append((prio, hits))
+                    enough = enough or time.monotonic() + GRACE_S
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return buckets
 
 
 def search_public_web(
@@ -699,33 +698,35 @@ def search_public_web(
     max_n = max(1, min(12, int(limit or 8)))
 
     tasks: list[tuple[int, str, Any]] = []
+    folded = keyless.fold(q)
+    trouble = bool(keyless.stack_site(q))
     # Domain-aware official public JSON APIs (priority 0)
     if _STEAM_QUERY_RE.search(q) and _STEAM_FREE_RE.search(q):
         tasks.append((0, "steam_official", lambda: search_steam_store_official(q, language=language, limit=5, timeout=timeout)))
     if _GITHUB_QUERY_RE.search(q):
         tasks.append((0, "github_official", lambda: search_github_official(q, limit=4, timeout=timeout)))
-    if _ARCH_QUERY_RE.search(q):
+    if _ARCH_QUERY_RE.search(q) and not trouble and not re.search(r"\b(?:debian|ubuntu|fedora)", folded):
         tasks.append((0, "arch_official", lambda: search_arch_packages_official(q, limit=4, timeout=timeout)))
+    for prio, name, fn in keyless.routes(q, kind=kind):
+        tasks.append((prio, name, lambda fn=fn: fn(q, timeout=timeout)))
+    has_own_source = any(prio == 0 for prio, _name, _fn in tasks)
 
-    # General public RSS search (priority 1: direct canonical URLs from Bing News RSS, priority 2: Google News RSS)
-    tasks.append((1, "bing_rss", lambda: search_bing_news_rss(q, language=language, limit=max_n, timeout=timeout)))
-    tasks.append((2, "google_news_rss", lambda: search_google_news_rss(q, language=language, limit=min(max_n, 6), timeout=timeout)))
-
-    # General reference fallback for non-news factual lookups (priority 3)
-    if kind != "news" and not recent:
+    # Encyclopedia for lookups (priority 3); it does not answer a price, shop, recommendation or error-message question.
+    if kind != "news" and not recent and not trouble and not _NEEDS_FULL_WEB_RE.search(folded):
         tasks.append((3, "wikipedia", lambda: search_wikipedia_official(q, language=language, limit=4, timeout=timeout)))
 
-    buckets: list[tuple[int, list[dict[str, Any]]]] = []
-    with ThreadPoolExecutor(max_workers=min(4, len(tasks)), thread_name_prefix="jarvis-pubsearch") as pool:
-        fut_map = {pool.submit(fn): (prio, name) for prio, name, fn in tasks}
-        for fut in as_completed(fut_map, timeout=timeout + 2.5):
-            prio, _name = fut_map[fut]
-            try:
-                res = fut.result(timeout=0.1)
-                if res:
-                    buckets.append((prio, list(res)))
-            except Exception:
-                continue
+    # News search feeds (Bing 1, Google 2) only for news and "what is new" questions that no official source covers:
+    # both publishers limit these feeds to personal, non-commercial reading.
+    feeds = [
+        (1, "bing_rss", lambda: search_bing_news_rss(q, language=language, limit=max_n, timeout=timeout)),
+        (2, "google_news_rss", lambda: search_google_news_rss(q, language=language, limit=min(max_n, 6), timeout=timeout)),
+    ] if is_fresh_query(q, recent=recent, kind=kind) else []
+    if not has_own_source:
+        tasks += feeds
+        feeds = []
+    buckets = _gather(tasks, timeout) if tasks else []
+    if feeds and not any(prio == 0 for prio, _hits in buckets):
+        buckets += _gather(feeds, timeout)
 
     buckets.sort(key=lambda pair: pair[0])
     # If Steam's authoritative official live Store API already returned active free promotions,
@@ -753,7 +754,7 @@ def search_public_web(
                 blob = f"{h.get('title') or ''} {h.get('snippet') or ''} {u}".casefold()
                 if "steam" not in blob:
                     continue
-            key = _canonical_url_key(u)
+            key = canonical_source_url(u)
             if prio == 0 and h.get("steam_app_id"):
                 key += "#" + str(h.get("offer_kind") or "")
             if key in seen:
@@ -784,3 +785,19 @@ class PublicWebSearch:
             "images": [],
             "provider": "Ücretsiz Resmî/RSS Arama",
         }
+
+
+def open_sources(data: dict[str, Any]) -> dict[str, Any] | None:
+    """A text search without any key or own server asks the open sources first; None leaves it to the search broker."""
+    from ..memory_store import credential
+    from ..sensitive_text import contains_secret, mask_personal
+    from .providers import VERIFIED_PUBLIC_PROVIDERS
+    query, kind = str(data.get("query") or ""), data.get("kind", "web")
+    if (kind not in ("web", "news") or data.get("force") or data.get("endpoint") not in (None, "", *VERIFIED_PUBLIC_PROVIDERS)
+            or any(data.get(k) for k in ("configured", "serper_configured", "exa_configured", "tavily_configured"))
+            or credential(query) or contains_secret(query) or mask_personal(query) != query or re.search(r"@|(?:^|\s)[~/]\S", query)):
+        return None
+    try:
+        return dict(PublicWebSearch().search(query, kind=kind, recent=bool(data.get("recent"))), warning="", cached=False)
+    except ValueError:
+        return None
