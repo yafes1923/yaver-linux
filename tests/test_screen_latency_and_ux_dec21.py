@@ -581,6 +581,15 @@ class StubObj(QObject):
     def dismissError(self): pass
 
 
+class StubStage(QObject):  # the live steps come from stage.py, not from the message
+    changed = Signal()
+    rows = []
+    running = Property(bool, lambda s: bool(s.rows), notify=changed)
+    planned = Property(bool, lambda s: False, notify=changed)
+    progress = Property("QVariantList", lambda s: s.rows, notify=changed)
+    elapsedSeconds = Property(int, lambda s: -1, notify=changed)
+
+
 class StubBackend(QObject):
     changed = Signal()
     themeNameChanged = Signal()
@@ -591,6 +600,9 @@ class StubBackend(QObject):
         self._busy = True
         self._chat_model = StubChatModel([])
         self._stub = StubObj()
+        self._stage = StubStage()
+    @Property(QObject, constant=True)
+    def stage(self): return self._stage
     @Property(str, notify=themeNameChanged)
     def themeName(self): return self._theme
     @Property(bool, constant=True)
@@ -737,6 +749,8 @@ assert strip.sanitizeStatusText("İşlem gerçekleştiriliyor") == "Kontrol edil
 assert "(ACP)" not in strip.sanitizeStatusText("Gemini (ACP) yanıt hazırlıyor…")
 assert not strip.sanitizeStatusText("Çalıştırılıyor: Disk kontrolü").startswith("Çalıştırılıyor")
 
+backend._stage.rows = [{{"title": "Ekranı oku", "status": "in_progress"}}]
+backend._stage.changed.emit()
 # Switch to "Yanıtlanıyor" with empty progressText + real steps -> displayStatusText falls back to "Kontrol ediliyor…"
 backend._chat_model.set_rows([
     {{
@@ -745,9 +759,6 @@ backend._chat_model.set_rows([
         "time": "06:30",
         "status": "Yanıtlanıyor",
         "progressText": "",
-        "progressPhase": "",
-        "planSteps": [{{"title": "Ekranı oku", "status": "in_progress"}}],
-        "elapsedSeconds": -1,
         "sources": [],
         "images": [],
         "files": [],

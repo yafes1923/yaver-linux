@@ -18,6 +18,7 @@ WAITING = frozenset(("Yanıt bekleniyor", "Yanıtlanıyor", "streaming"))
 FAILED = frozenset(("Tamamlanamadı",))
 LEAVE_MS = 260          # the old scene fades before the new one comes in
 MAX_STEPS = 60
+STEP_STATUS = {"running": "in_progress", "done": "completed", "failed": "failed", "denied": "denied"}
 MAX_OUTPUT = 6000
 MAX_PICTURE = 6_000_000
 
@@ -182,7 +183,7 @@ def answer_cards(text: str, *, theme: str = "obsidian") -> list[dict[str, Any]]:
 
 
 def _message_cards(message: dict[str, Any], theme: str) -> list[dict[str, Any]]:
-    text = str(message.get("text") or "")
+    text = str(message.get("shownText") or message.get("text") or "")
     cards = answer_cards(text, theme=theme)
     if message.get("status") in FAILED:
         cards = [dict(c, tone="danger") if i == 0 and c["kind"] == "headline" else c for i, c in enumerate(cards)]
@@ -224,6 +225,7 @@ class Stage(QObject):
     """Follows the controller's messages and tool results; the page only draws what is here."""
 
     changed = Signal()
+    ticked = Signal()
     _engineStep = Signal(str)  # the engine reports from its own thread
 
     def __init__(self, controller: Any, parent: QObject | None = None) -> None:
@@ -238,6 +240,11 @@ class Stage(QObject):
         self._progress = ""
         self._place = self._where()
         self._began = 0.0
+        self._running = False       # the request is being worked on; the chat follows its steps even when the stage is closed
+        self._plan: list[dict[str, str]] = []
+        self._clock = QTimer(self)
+        self._clock.setInterval(1000)
+        self._clock.timeout.connect(self.ticked)
         self._swap = QTimer(self)
         self._swap.setSingleShot(True)
         self._swap.timeout.connect(self._enter)
@@ -262,35 +269,58 @@ class Stage(QObject):
                 self._reset()
                 return
             self._begin()
-        if not self._scene:
-            return
         messages = self._messages()
         last = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
         reply = next((m for m in reversed(messages[last + 1:]) if m.get("role") == "assistant"), None)
         if reply is None:
             return
-        self._light(_message_topics(reply))
-        if reply.get("status") in WAITING:
+        waiting = reply.get("status") in WAITING
+        if waiting:
+            self._run(True)
+        elif str(reply.get("text") or "").strip() or not getattr(self._c, "busy", False):
+            self._run(False)
+        if self._scene:
+            self._light(_message_topics(reply))
+        if waiting:
             if self._scene == "answer":  # the same request goes on (another round, a continued task)
                 self._show("live", [])
             self._note_progress(str(reply.get("progressText") or ""))
             return
-        if str(reply.get("text") or "").strip():
+        if self._scene and str(reply.get("text") or "").strip():
             self._finish(reply)
+
+    def _run(self, on: bool) -> None:
+        if on == self._running:
+            return
+        self._running = on
+        if on:
+            self._clock.start()
+        else:
+            self._clock.stop()
+            for row in self._step_rows:
+                if row["state"] == "running":
+                    row["state"] = "unknown"
+            self._steps.sync(self._step_rows)
+        self.changed.emit()
 
     def _begin(self) -> None:
         user = next((m for m in reversed(self._messages()) if m.get("role") == "user"), {})
         self._question = str(user.get("text") or "").strip()[:300]
-        self._step_rows, self._topics, self._window, self._progress = [], [], {}, ""
+        self._step_rows, self._topics, self._window, self._progress, self._plan = [], [], {}, "", []
         self._began = time.monotonic()
         self._steps.sync([])
         self._show("live", [])
 
     def _reset(self) -> None:
+        self._run(False)
+        self._step_rows, self._progress, self._plan, self._began = [], "", [], 0.0
+        self._steps.sync([])
+        self._close()
+
+    def _close(self) -> None:
         self._swap.stop()
         self._scene, self._question, self._topics, self._leaving = "", "", [], False
-        self._step_rows, self._window, self._next, self._progress = [], {}, [], ""
-        self._steps.sync([])
+        self._window, self._next = {}, []
         self._cards.sync([])
         self.changed.emit()
 
@@ -313,11 +343,20 @@ class Stage(QObject):
 
     def tool_executed(self, record: Any) -> None:
         """One finished tool call (`RuntimeToolRecord`)."""
-        if not self._scene:
+        if not (self._scene or self._running):
             return
         name = str(getattr(record, "capability", "") or "")
         data = getattr(record, "data", None)
         data = data if isinstance(data, dict) else {}
+        if name == "task.update_plan" and getattr(record, "ok", False) and isinstance(data.get("steps"), list):
+            # The plan is shown itself; writing it down is not a step of the work.
+            self._plan = [{"title": str(s.get("step") or "")[:160], "status": str(s.get("status") or "pending")}
+                          for s in data["steps"] if isinstance(s, dict) and s.get("step")]
+            self._step_rows = [r for r in self._step_rows if r["state"] != "running"]
+            self._progress = ""
+            self._steps.sync(self._step_rows)
+            self.changed.emit()
+            return
         topic = topic_of(name)
         state = "denied" if getattr(record, "denied", False) else "done" if getattr(record, "ok", False) else "failed"
         row = next((r for r in reversed(self._step_rows) if r["state"] == "running"), None)
@@ -329,6 +368,9 @@ class Stage(QObject):
                    if getattr(record, "summary_tr", "") else "")
         self._progress = ""
         self._steps.sync(self._step_rows)
+        if not self._scene:
+            self.changed.emit()
+            return
         window = window_of(name, data)
         if window is not None:
             if window["app"] == self._window.get("app") == "browser" and not window["image"] and window["address"] == self._window["address"]:
@@ -344,8 +386,9 @@ class Stage(QObject):
 
     @Slot(str)
     def _add_engine_step(self, text: str) -> None:
-        if text and self._scene == "live":
-            self._light(["desktop"])
+        if text and (self._scene == "live" or self._running and not self._scene):
+            if self._scene:
+                self._light(["desktop"])
             self._add_step(text, "ran")  # the engine tells that a step ended, not whether it worked
 
     def _light(self, topics: list[str]) -> None:
@@ -356,10 +399,6 @@ class Stage(QObject):
 
     # --- scenes
     def _finish(self, reply: dict[str, Any]) -> None:
-        for row in self._step_rows:
-            if row["state"] == "running":
-                row["state"] = "unknown"
-        self._steps.sync(self._step_rows)
         cards = _message_cards(reply, str(getattr(self._c, "themeName", "") or "obsidian"))
         sources = []
         if hasattr(self._c, "messageSources"):
@@ -398,8 +437,21 @@ class Stage(QObject):
     @Slot()
     def dismiss(self) -> None:
         """Back to the resting page. A running task goes on; the next request opens the stage again."""
-        self._reset()
+        if self._running:
+            self._close()
+        else:
+            self._reset()
 
+    @Property(bool, notify=changed)
+    def running(self) -> bool: return self._running
+    @Property(bool, notify=changed)
+    def planned(self) -> bool: return bool(self._plan)
+    @Property("QVariantList", notify=changed)
+    def progress(self) -> list[dict[str, str]]:
+        """The plan the model keeps, and without one the steps that really started; only a plan has a known length."""
+        return self._plan or [{"title": r["title"], "status": STEP_STATUS.get(r["state"], "")} for r in self._step_rows]
+    @Property(int, notify=ticked)
+    def elapsedSeconds(self) -> int: return int(time.monotonic() - self._began) if self._running and self._began else -1
     @Property(bool, notify=changed)
     def active(self) -> bool: return bool(self._scene)
     @Property(str, notify=changed)

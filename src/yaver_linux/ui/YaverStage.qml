@@ -46,8 +46,19 @@ Item {
             font.pixelSize: 13; font.weight: Font.DemiBold
         }
         Text {
+            objectName: "stageProgress"
+            visible: stage.live && text.length > 0 && stage.width >= 300
+            readonly property var plan: stage.feed.planned ? stage.feed.progress : []
+            readonly property int seconds: stage.feed.elapsedSeconds
+            text: [plan.length > 0 ? plan.filter(s => s.status === "completed").length + " / " + plan.length + " adım" : "",
+                   seconds < 3 ? "" : seconds < 60 ? seconds + " sn" : Math.floor(seconds / 60) + " dk " + seconds % 60 + " sn"].filter(Boolean).join(" · ")
+            color: SharedTheme.stageMuted
+            font.pixelSize: 13
+        }
+        Text {
             objectName: "stageQuestion"
             Layout.fillWidth: true
+            visible: !stage.live || stage.width >= 420
             text: stage.feed.question
             textFormat: Text.PlainText
             color: SharedTheme.stageMuted
@@ -55,8 +66,8 @@ Item {
             elide: Text.ElideRight
             maximumLineCount: 1
         }
-        ActionButton { objectName: "stageChatButton"; text: "Sohbette aç"; quiet: true; compact: true; onClicked: stage.chatRequested() }
-        ActionButton { objectName: "stageCloseButton"; text: "Kapat"; glyph: "close"; quiet: true; compact: true; hint: "Küreye dön (Esc); süren görev devam eder"; onClicked: stage.closeRequested() }
+        ActionButton { objectName: "stageChatButton"; text: stage.width < 420 ? "Sohbet" : "Sohbette aç"; quiet: true; compact: true; onClicked: stage.chatRequested() }
+        ActionButton { objectName: "stageCloseButton"; text: stage.width < 420 ? "" : "Kapat"; Accessible.name: "Kapat"; glyph: "close"; quiet: true; compact: true; hint: "Küreye dön (Esc); süren görev devam eder"; onClicked: stage.closeRequested() }
     }
 
     Flickable {

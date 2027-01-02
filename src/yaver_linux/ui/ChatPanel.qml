@@ -10,6 +10,7 @@ Rectangle {
     color: "transparent"; radius: 20; border.color: "transparent"
     property alias draft: composer.text
     readonly property bool empty: history.count === 0
+    readonly property var stageFeed: backend.stage || null  // read here so that it follows the first request from its start
     function openHistoryDialog() {
         backend.memory.searchHistory("")
         savedChats.open()
@@ -336,7 +337,8 @@ Rectangle {
                     || (modelData.text || "").indexOf("```yaver-") >= 0
                     || !!modelData.taskSummary
                     || !!modelData.taskFeedback
-                    || (!isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor") && ((modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0))
+                    || (!isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor") && ((modelData.progressText || "").length > 0 || (panel.stageFeed !== null && panel.stageFeed.running)))
+                    || (modelData.shownText || "").length > 0
                     || (modelData.text || "").indexOf("\n### ") >= 0)
                 readonly property bool hasCommand: !isUser && (modelData.text || "").includes("```")
                 readonly property bool isLongText: (modelData.text || "").length > 240
@@ -404,7 +406,11 @@ Rectangle {
                         id: messageColumn
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 14; spacing: 8
                         readonly property bool isResponding: !messageRow.isUser && (modelData.status === "Yanıtlanıyor" || modelData.status === "Yanıt bekleniyor")
-                        readonly property bool hasProgressData: (modelData.progressText || "").length > 0 || (modelData.planSteps || []).length > 0
+                        // The steps of the request that runs now; they come from stage.py, as on the Yaver page.
+                        readonly property var feed: isResponding && panel.stageFeed !== null && panel.stageFeed.running ? panel.stageFeed : null
+                        readonly property var liveSteps: feed ? feed.progress : []
+                        readonly property bool hasProgressData: (modelData.progressText || "").length > 0
+                            || (liveSteps.length > 0 && (modelData.text || "").length === 0)
                         readonly property bool showProgressStrip: isResponding && hasProgressData
                         readonly property bool isAwaitingAuthorization: !messageRow.isUser && (
                             modelData.status === "Yetkilendirme bekleniyor"
@@ -606,10 +612,10 @@ Rectangle {
                             }
                         }
                         MessageBody {
-                            visible: !modelData.briefingCard && (!(modelData.weather || []).length || messageColumn.hasStructuredWeather) && !(modelData.disks || []).length
+                            visible: !modelData.briefingCard && !(messageColumn.showProgressStrip && !modelData.text) && (!(modelData.weather || []).length || messageColumn.hasStructuredWeather) && !(modelData.disks || []).length
                             plain: modelData.role === "user"
                             streaming: modelData.status === "Yanıtlanıyor"
-                            message: modelData.text
+                            message: modelData.shownText || modelData.text
                             messageIndex: messageRow.index
                             showSources: !!modelData.showSources && !(modelData.sourceSelection || []).length
                             explicitLinks: !!modelData.explicitLinks
@@ -629,9 +635,9 @@ Rectangle {
                             Layout.fillWidth: true
                             active: messageColumn.showProgressStrip
                             statusText: messageColumn.showProgressStrip ? (modelData.progressText || "") : ""
-                            phaseLabel: messageColumn.showProgressStrip ? (modelData.progressPhase || "") : ""
-                            steps: messageColumn.showProgressStrip ? (modelData.planSteps || []) : []
-                            elapsedSeconds: (messageColumn.showProgressStrip && modelData.elapsedSeconds !== undefined) ? Number(modelData.elapsedSeconds) : -1
+                            steps: messageColumn.showProgressStrip ? messageColumn.liveSteps : []
+                            planned: messageColumn.feed !== null && messageColumn.feed.planned
+                            elapsedSeconds: messageColumn.showProgressStrip && messageColumn.feed ? messageColumn.feed.elapsedSeconds : -1
                             cancellable: backend.busy
                             onCancelRequested: backend.cancelCurrentResponse()
                         }
@@ -1225,8 +1231,7 @@ Rectangle {
             }
         }
         RowLayout {
-            Text { text: "↵ Gönder   ·   Shift + ↵ Yeni satır   ·   Dosya ekle / sürükle-bırak / Ctrl+V görsel"; color: theme.subtle; font.pixelSize: 12 }
-            Item { Layout.fillWidth: true }
+            Text { Layout.fillWidth: true; elide: Text.ElideRight; text: "↵ Gönder   ·   Shift + ↵ Yeni satır   ·   Dosya ekle / sürükle-bırak / Ctrl+V görsel"; color: theme.subtle; font.pixelSize: 12 }
             Text { visible: panel.width > 650; text: "Model çıktıları komut olarak çalıştırılmaz."; color: theme.subtle; font.pixelSize: 12 }
         }
     }
