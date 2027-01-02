@@ -17,31 +17,40 @@ Denemeler Debian 13 dizüstünde (KDE Wayland, 2 çekirdek, 2,7 GB bellek) ekran
 | Güncelleme | İsteğe bağlı sürüm yeniden soruluyordu | "Bu sürümü istemiyorum" denen sürüm bir daha sorulmaz |
 | Öğrenme | Silinen kayıt geri gelebiliyordu; sınır haftada bir uygulanıyordu | Kalıcı hatırlanır; 200 ders ve 100 beceri sınırı her bakımda korunur |
 | Arama | Yavaş sağlayıcı bütün aramayı bekletiyordu | 3 saniye sonra yedeğe geçilir |
+| Yanıt | Yanıttaki resim adresi tıklamadan istenebiliyordu (bilgi sızıntısı) | Hiç istenmez; resimler yalnız bilinen üç siteden gelir |
+| Yanıt | Adım ve ilerleme alanlarını dolduran kod yoktu | Gerçek görev adımları ve süre görünür |
+| MK v1 | Yazarken odak başka alana kayınca yazı sürüyordu | En çok 24 harf sonra durur ve ne kadarının girdiğini söyler |
+| MK v1 | `rm a.txt` için verilen onay sonraki `rm` komutlarına da geçiyordu | Onay yalnız o komut içindir |
+| Arama | Anahtarsız 8 denemenin 5'i sonuç veriyordu | 8'i de veriyor; kaynaklar açık ve resmî |
+| Güncelleme | Geri almada Python paketleri dönmüyordu | Paketler de döner, her adımda kesilebilir |
+| Kurulum | 0.4.1'de kurulumu yarım bırakan kullanıcı ilk kurulumda kilitlenirdi | Eski sihirbaz "Sonra devam et" ile açılır |
 | Genel Bakış | Donanım ve durum bilgisi yoktu | Canlı göstergeler ve durum satırı var |
 
 ## Açık kalanlar
 
 ### MK v1
-- Aynı pencerede yazarken odak başka alana geçerse fark edilmeyebilir.
-- Bazı masaüstü istekleri ("KCalc ile hesapla", "koyu temaya geç") ve sesli istekler sohbet üzerinden gidiyor; bu yavaş.
-- Her sohbet turu sıcak motoru kapatıyor; sonraki görev soğuk başlıyor.
-- Takip isteği görevi baştan başlatıyor.
+- Gerçek masaüstünde denenmedi: odak kayması, adıyla istenen betiğin kaydı, ilk görevin bekleme süresi.
+- Her sohbet turu sıcak motoru kapatıyor; sonraki görev soğuk başlıyor. Takip isteği görevi baştan başlatıyor.
+- "KCalc ile hesapla" gibi bazı istekler ve sesli istekler sohbet üzerinden gidiyor.
 
 ### Arama ve yanıt
-- Anahtarsız genel web araması güvenilir çalışmıyor: kamu sunucuları isteği sınırlıyor ya da robot denetimi gösteriyor. Vikipedi çalışıyor.
-- Karşılaştırma, haber, video, hesap ve harita kartlarını gösteren arayüz var, ama bu kartları üreten bölüm yok.
+- Anahtarsız arama bütün webi taramaz: mağaza, yer, yorum ve çoğu fiyat sorusu sonuç vermez.
+- Google Haberler ve Bing haber akışlarının koşulları bu kullanıma izin vermiyor görünüyor; kaldırılması karar bekliyor.
+- Modelin yeni kart biçimlerine ve uzunluk kuralına uyduğu gerçek modelle denenmedi.
+- Kod tarafından kurulan haber ve video kartları geçmişten açılan sohbette düz metin olarak döner.
 
 ### Kurulum ve güncelleme
-- Geri alma uygulama dosyalarını döndürüyor, Python paketlerini döndürmüyor.
-- Arch'ta yetkili yardımcı güncellemesi `pacman -Sy` kullanıyor; kısmi yükseltme riski var. Arch makinesinde denenmeden değiştirilmedi.
+- İlk kurulumda internet yoksa yapay zekâ adımı geçilemez. Yönetici yetkisi ve `secret-tool` yoksa da kurulum bitmez; nedeni ekranda yazar.
+- 0.4.1'den ilk güncellemeyi 0.4.1 yapar; bu geçişte paket yedeği olmaz.
+- Arch değişikliği yalnız sahte `pacman` ile denendi ve kullanıcıya ancak yeni imzalı yardımcı paketle ulaşır.
 
 ### Panel
 - Yaver sekmesindeki uçbirim ve tarayıcı görünümü izleme amaçlı; içinden komut yazılan gerçek uçbirim ve canlı tarayıcı yok.
 
 ### Rust
-- Tam geçiş yapılmadı. Çekirdekte on kaynak dosya var; bu turda yeni modül taşınmadı.
-- Sıradaki adaylar: dosya özetleme ve arama (`agent/files.py`), pano, MK v1 ekran okuma (`goz.py`), iş yükü ve koruma tarayıcıları.
-- PySide6 arayüzü, ses, OCR ve tarayıcı kitaplıkları Python'a bağlı. Python'u tümüyle kaldırmak yakın vadede gerçekçi değil.
+- Geçiş kısmi. `src` içinde yaklaşık 248 bin satır Python, çekirdekte 5,9 bin satır Rust var. Ölçüm ve kalan modüller: `docs/RUST_GECIS_PLANI.md`.
+- PySide6 arayüzü, ses, OCR ve tarayıcı kitaplıkları Python'a bağlı; Python'u tümüyle kaldırmak yakın vadede gerçekçi değil.
+- Bellek kullanımı değişmedi.
 
 ### MK v2
 - Bu turda çalışılmadı. V1 ana sistem olarak duruyor.

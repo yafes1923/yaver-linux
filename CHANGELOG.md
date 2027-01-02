@@ -8,12 +8,18 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 - **Yaver sekmesi:** Kürenin yerini canlı sahne aldı; açılan uygulama, arama, sonuç ve görev adımları sahnede görünür.
 - **İlk kurulum:** Yalnız zorunlu dört adım (Kur, Yapay zekâ, Arama, Hazır). İlk kurulumda "Atla" ve "Sonra devam et" yok; Ayarlar'dan açılan tam sihirbazda duruyor.
 - **Genel Bakış:** İşlemci, ekran kartı, bellek, disk ve sıcaklık canlı; güvenlik, sistem, görev, sürüm ve öğrenme durumu tek satırda. Ölçülemeyen değer "—" görünür.
+- **Yanıt kartları:** Karşılaştırma, haber, video, hesap ve yol tarifi soruları kendi kartıyla yanıtlanır. Sohbette gerçek adımlar ve geçen süre görünür; yanıtlar önce sonucu söyler.
+- **Anahtarsız arama:** Genel bilgi, yazılım hatası, deprem, Debian sürümü ve makale soruları doğrudan açık resmî kaynaklara sorulur. Bütün web taranmaz.
+- **Rust:** Dosya adı arama, dosya içinde arama ve Türkçe sözcük ayırma Rust'a taşındı; ev klasöründe dosya arama bu dizüstünde 3,9 saniyeden 0,5 saniyeye indi. Python yedeği duruyor.
 - **Güncelleme bildirimi:** Zorunlu sürüm eski sürümü kilitler; istenmeyen isteğe bağlı sürüm bir daha sorulmaz.
 
 ### Güvenlik ve Düzeltmeler
 - **Onay:** Yanıtlanmayan soruda ileti gönderilmez. "Kalıcı olarak sil" artık her zaman sorulur.
 - **Kurulum sihirbazı:** 0.4.1'de görünmeyen Arama ve Özet sayfaları geri geldi. Eksik sistem paketleri tek seferde kurulur; `pkexec` olmayan Debian'da uçbirim yolu verilir.
-- **MK v1:** Başka pencereye yazılmaz, öne gelmeyen pencere hazır sayılmaz, görülmeyen sonuç "tamam" diye bildirilmez, aynı hata üç kez olursa görev durur. Adıyla istenen bilinen sitelerin giriş ve arama sayfası ile hücre biçimlendirme gereksiz yere sorulmaz; başka her adres sorulur. Yanıt vermeyen onay denetçisi görev sonuna kadar ret sayılmaz.
+- **MK v1:** Başka pencereye yazılmaz, öne gelmeyen pencere hazır sayılmaz, görülmeyen sonuç "tamam" diye bildirilmez, aynı hata üç kez olursa görev durur. Adıyla istenen bilinen sitelerin giriş ve arama sayfası ile hücre biçimlendirme gereksiz yere sorulmaz; başka her adres sorulur. Yanıt vermeyen onay denetçisi görev sonuna kadar ret sayılmaz. Yazarken odak başka alana kayarsa durur; adıyla istenen betik ve harfi harfine yazılan komut sorulmaz; bir komuta verilen onay başka komuta geçmez.
+- **Yanıt:** Yanıtın içindeki resim adresi kendiliğinden istenmez.
+- **Geri alma:** Önceki sürüme dönülürken Python paketleri de döner.
+- **Arch:** Yetkili yardımcı güncellemesi dağıtımın paket listelerini yenilemez; kısmi yükseltme olmaz.
 - **Arama:** Yavaş sağlayıcı beklenmeden yedeğe geçilir. Bilgisayar incelemesi yanıtı sonuç bölümünü korur.
 - **Öğrenme:** Silinen ya da kapatılan kayıt geri gelmez; 200 ders ve 100 beceri sınırı her bakımda korunur. Kartta başarı oranı, son kullanım ve kaynak görünür.
 - **Ayarlar:** "Hakkında" en sonda; sesli karşılama ve ses motoru tek yerde.
