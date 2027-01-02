@@ -87,6 +87,18 @@ class Routing(Keyless):
                    if " OR " in q["gsrsearch"][0] else wiki(("SSE4", "Anlık görüntü komutları.")))
         self.assertEqual(P.search_public_web("Btrfs anlık görüntü nedir")[0]["title"], "Btrfs — Vikipedi")
 
+    def test_the_answer_text_comes_from_the_api(self):
+        q = {"question_id": 7, "title": "Python asyncio timeout", "link": "https://stackoverflow.com/questions/7/x", "is_answered": True}
+        self.serve(stackexchange=lambda query: {"items": [{"question_id": 7, "body": "<p>Use <code>asyncio.timeout()</code>.</p>"}]}
+                   if "filter" in query else {"items": [q, {**q, "question_id": 8, "is_answered": False}]})
+        hits = P.search_public_web("python asyncio timeout hatası nasıl yakalanır")
+        self.assertEqual([(h["url"], h["text"]) for h in hits], [(q["link"], "Use asyncio.timeout() .")])
+
+    def test_no_quake_in_the_place_is_said_so(self):
+        self.serve(afad=[{"eventID": "1", "magnitude": "3.3", "depth": "7", "date": "2027-01-02T05:46:56", "location": "Didim (Aydın)"}])
+        self.assertIn("İzmir için son 2 günde 2 ve üzeri kayıt yok", P.search_public_web("İzmir'de deprem mi oldu")[0]["snippet"])
+        self.assertNotIn("kayıt yok", P.search_public_web("az önce deprem mi oldu")[0]["snippet"])
+
     def test_debian_versions_come_from_debian(self):
         net = self.serve(sources_debian_org={"versions": [{"version": "153.9.0esr-1", "suites": ["sid"]}, {"version": "153.5.1esr-1", "suites": ["trixie"]}]})
         hit = P.search_public_web("Debian firefox-esr paketi hangi sürümde")[0]

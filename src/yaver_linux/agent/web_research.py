@@ -450,7 +450,8 @@ class WebResearchToolService:
                     continue
                 if pub_hits:
                     ranked_lists.append(pub_hits)
-                    names = list(dict.fromkeys(str(h.get("provider") or "") for h in pub_hits if h.get("provider")))
+                    names = list(dict.fromkeys(str(h.get("provider") or "").removeprefix("Ücretsiz RSS Arama (").removesuffix(" RSS)")
+                                               for h in pub_hits if h.get("provider")))
                     used_providers.append("Ücretsiz Resmî/RSS Arama" + (f" ({', '.join(names)})" if names else ""))
                     return
 
@@ -659,7 +660,9 @@ class WebResearchToolService:
                 # Brave allows its extracts only in transient storage. `snippet` is saved with the sources of the chat,
                 # so the extract goes to the model alone, under the name that page readings use.
                 **({"snippet": "", "text_snippet": " ".join(str(h.get("snippet") or h.get("text") or "").split())[:600]}
-                   if h.get("from_llm_context") else {"snippet": " ".join(str(h.get("snippet") or "").split())[:260]}),
+                   if h.get("from_llm_context") else {
+                       "snippet": " ".join(str(h.get("snippet") or "").split())[:260],
+                       **({"text_snippet": str(h["text"])[:600]} if h.get("search_engine") == "official_api" and h.get("text") else {})}),
             })
 
         if not rows:
@@ -686,7 +689,7 @@ class WebResearchToolService:
         lines = [
             f"{r['rank']}. [{r['authority']}] {r['title']} ({r['host']}"
             + (f", yayın: {r['published']}" if r["published"] else ", yayın tarihi: belirtilmemiş")
-            + f")\n   URL: {r['url']}\n   Özet: {r['snippet'] or r.get('text_snippet', '')}"
+            + f")\n   URL: {r['url']}\n   Özet: {r.get('text_snippet') or r['snippet']}"
             for r in rows
         ]
         wrapped = UntrustedContent.wrap(

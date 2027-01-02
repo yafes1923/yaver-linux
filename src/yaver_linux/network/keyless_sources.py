@@ -139,18 +139,30 @@ def stack_site(query: str) -> str:
 
 
 def search_stack_exchange(query: str, *, limit: int = 4, timeout: float = 6.0) -> list[dict[str, Any]]:
-    """Answered questions from the Stack Exchange API (keyless: 300 requests a day per address)."""
+    """Answered questions and their best answers from the Stack Exchange API (keyless: 300 requests a day per address).
+
+    The pages themselves refuse automated reading, so the answer text comes from the API too.
+    """
     site = stack_site(query)
     if not site:
         return []
     data = _json("https://api.stackexchange.com/2.3/similar?" + urlencode({
         "order": "desc", "sort": "relevance", "title": _english(query), "site": site, "pagesize": 10}), timeout=timeout)
-    rows = [r for r in data.get("items") or [] if r.get("is_answered") and str(r.get("link") or "").startswith("https://")]
+    rows = [r for r in data.get("items") or [] if r.get("is_answered") and str(r.get("link") or "").startswith("https://")][:limit]
+    best: dict[int, str] = {}
+    if rows:
+        try:
+            ids = ";".join(str(int(r["question_id"])) for r in rows)
+            for a in _json(f"https://api.stackexchange.com/2.3/questions/{ids}/answers?" + urlencode({
+                    "order": "desc", "sort": "votes", "site": site, "pagesize": 12, "filter": "withbody"}), timeout=timeout).get("items") or []:
+                best.setdefault(a.get("question_id"), _text(a.get("body"), 600))
+        except (ValueError, OSError, KeyError, TypeError):
+            pass  # the questions are still useful without their answers
     name = {"stackoverflow": "Stack Overflow", "askubuntu": "Ask Ubuntu", "unix": "Unix & Linux Stack Exchange"}[site]
-    return [_hit(r.get("title") or "", r["link"],
+    return [dict(_hit(r.get("title") or "", r["link"],
                  f"{r.get('answer_count') or 0} yanıt, {r.get('score') or 0} puan. Etiketler: {', '.join(r.get('tags') or [])}", name,
                  published=datetime.fromtimestamp(int(r["creation_date"]), TURKEY_TZ).isoformat() if r.get("creation_date") else "",
-                 official=False) for r in rows[:limit]]
+                 official=False), text=best.get(r.get("question_id"), "")) for r in rows]
 
 
 def search_archwiki(query: str, *, limit: int = 3, timeout: float = 6.0) -> list[dict[str, Any]]:
@@ -236,9 +248,12 @@ def search_earthquakes(query: str, *, limit: int = 8, timeout: float = 6.0) -> l
         source = "USGS"
     here = [q for q in quakes if places and _about(places, q[1])]
     hits = []
+    asked = re.search(r"\b([A-ZÇĞİÖŞÜ]\w+)['’][dt][ae]\b", query)
+    none_here = (f"{asked[1]} için son {30 if big else 2} günde {4.5 if big else 2} ve üzeri kayıt yok; başka yerdeki deprem: "
+                 if asked and places and not here and source == "AFAD" and len(quakes) < 200 else "")
     for mag, place, when, depth, url in (here or quakes)[:limit]:
         local = when.astimezone(TURKEY_TZ)
-        hits.append(_hit(f"Deprem {mag} · {place}", url, f"Büyüklük {mag}, {place}, {local:%d.%m.%Y %H:%M} (Türkiye saati), derinlik {depth} km.",
+        hits.append(_hit(f"Deprem {mag} · {place}", url, f"{none_here}Büyüklük {mag}, {place}, {local:%d.%m.%Y %H:%M} (Türkiye saati), derinlik {depth} km.",
                          source, published=local.isoformat()))
     return hits
 
