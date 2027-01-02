@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 
 from .cekirdek import Hata
-from .goz import ETKIN, GORUNUR, ISARETLI, ODAKTA, SECILI, TUR, Ekran, Goz, Oge, anlat, bul, sade, tam_gecer, tarayici
+from .goz import kisa, ETKIN, GORUNUR, ISARETLI, ODAKTA, SECILI, TUR, Ekran, Goz, Oge, anlat, bul, sade, tam_gecer, tarayici
 from .kapi import ISTENMEDI, _ad_dislandi, _eylem_grubu_istekte, tuslar
 from .istek import parcalar
 from .model import ModelHatasi
@@ -123,6 +123,7 @@ class Motor:
         self.onceki: Ekran | None = None      # son değiştiren adımdan hemen önceki ekran
         self.gosterilen: Ekran | None = None  # modelin gördüğü ekran; numaralar yalnız onundur
         self.yazilan: list[str] = []          # motorun kendi yazdıkları: ekranda durması kanıt sayılmaz
+        self.turda_adim = False               # modele ekran gösterildiğinden beri bir adım yürüdü mü
         self.istenmedi_ret = ""               # son (b) istenmedi reddi
         self.istenmedi_denendi = False        # görev metni yeniden okunup bir kez denendi mi
 
@@ -220,6 +221,8 @@ class Motor:
                 if not aday:
                     tamam = False
                     break
+                if len(aday) > 1 and sade(aday[0].ad) != sade(ad):  # yarım adla birden çok satır: ilkine basmak yanlış işi yapabilir
+                    raise Olmadi(f"menüde “{ad}” birden çok: " + ", ".join(o.ad[:40] for o in aday[:6]) + ". Tam adını yaz")
                 ust = aday[0]
                 k = e.hepsi.index(ust)
                 ic = {k}
@@ -298,8 +301,17 @@ class Motor:
         except Hata as h:
             if "öndeki pencere" not in str(h) or str(h).startswith("yarım:"):
                 raise
+            eski = self.e.pencere if self.e else None
             self._hazir(1.0)
+            self._yabanci(eski)
             f()
+
+    def _yabanci(self, beklenen: dict[str, Any] | None) -> None:
+        """Öne başka bir programın penceresi geçtiyse (bildirim, kendiliğinden açılan pencere) ona yazılmaz; model yeni ekrana bakar."""
+        p = self.e.pencere if self.e else None
+        if beklenen and p and p["id"] != beklenen["id"] and p["pid"] != beklenen["pid"] and p["sinif"] != beklenen["sinif"] \
+                and not any(x in p["sinif"].casefold() for x in ("krunner", "plasmashell")):  # masaüstünün kendi arama kutusu kısayolla açılır
+            raise Olmadi(f"öne başka bir pencere geçti ({kisa(p)}); hiçbir şey yazılmadı. Doğru pencereyi pencere(...) ile öne al")
 
     def yaz(self, metin: str) -> None:
         metin = self._duz(metin)
@@ -379,17 +391,21 @@ class Motor:
         while time.monotonic() < son:
             yeni = [p for p in d["liste"] if p["id"] not in eski and p["normal"] and (ait(p) or p["pid"] == pid or time.monotonic() - bas_an > 3)]
             if yeni:
-                self.c.sor("one_al", id=yeni[-1]["id"])
+                self._one_al(yeni[-1]["id"], ad)
                 self._hazir()
                 return
             if hedef_klasor and var:
                 degisen = [p for p in d["liste"] if p["id"] in eski_baslik and p["normal"] and (p["baslik"] != eski_baslik[p["id"]] or (hedef_ad and hedef_ad in sade(p["baslik"])))]
                 if degisen:
-                    self.c.sor("one_al", id=degisen[-1]["id"])
+                    self._one_al(degisen[-1]["id"], ad)
                     self._hazir()
                     return
             d = self.c.sor("bekle", surum=d["surum"], ms=500)
         raise Olmadi(f"“{ad}” 25 saniyede pencere açmadı")
+
+    def _one_al(self, kimlik: str, ad: str) -> None:
+        if not self.c.sor("one_al", id=kimlik):
+            raise Olmadi(f"“{ad}” penceresi açıldı ama öne gelmedi")
 
     def ayar(self, ad: str) -> None:
         """Sistem Ayarları'nın bir sayfasını doğrudan açar."""
@@ -403,7 +419,7 @@ class Motor:
         while time.monotonic() < son:
             w = next((p for p in d["liste"] if "systemsettings" in p["sinif"] and p["normal"] and p["baslik"]), None)
             if w and (once.get(w["id"]) != w["baslik"] or sade(ad) in sade(w["baslik"])):
-                self.c.sor("one_al", id=w["id"])
+                self._one_al(w["id"], ad)
                 return self._hazir()
             d = self.c.sor("bekle", surum=d["surum"], ms=500)
         raise Olmadi(f"“{ad}” ayar sayfası 25 saniyede açılmadı")
@@ -451,7 +467,7 @@ class Motor:
                 gercek = [k for k in kanit if duz(k) not in bizim or e.icerir(k, alanlar=False, baslik=False)]
                 once = self.onceki or self.ilk
                 yeni = any(not self._gorunur(once, k) and not self._gorunur(self.ilk, k) for k in gercek)
-                self.kanit = "yok" if not kanit else "yeni" if yeni else "etki" if gercek and self.degisti and self.onceki and self.onceki.imza() != e.imza() else "zayıf"
+                self.kanit = "yok" if not kanit else "yeni" if yeni else "etki" if gercek and self.degisti and self.onceki and self.onceki.imza() != e.imza() else "zayıf" if self.degisti else "yok"
                 if self.degisti and self.kanit == "zayıf":
                     yanit += " (Sonucu ekrandan kesin doğrulayamadım.)"
                 raise Dur("bitti", yanit)
@@ -484,6 +500,9 @@ class Motor:
         if ad not in self.EYLEM:
             raise Olmadi(f"böyle bir işlev yok: {ad}")
         t = time.monotonic()
+        if ad in ("bas", "menu", "doldur", "sec", "isaretle", "yaz", "tus") and not self.turda_adim and self.gosterilen:
+            self._bak()  # model düşünürken öne başka bir program geçmiş olabilir
+            self._yabanci(self.gosterilen.pencere)
         if ad not in ("bekle", "bitti", "kaydir"):
             self.degisti |= ad != "pencere"
             self.onceki = self.e
@@ -503,10 +522,11 @@ class Motor:
             raise Olmadi(f"{ad}: yapılamadı ({type(e).__name__}: {str(e)[:80]})") from None
         finally:
             self.iz(ad=ad, satir=satir.strip()[:200], b=t, s=time.monotonic())
+        self.turda_adim = True
         return satir.strip()
 
     def _goster(self, e: Ekran, sekme: bool) -> str:
-        self.gosterilen = e
+        self.gosterilen, self.turda_adim = e, False
         return anlat(e, sekmeler=sekme)
 
     def _resim(self) -> str:
@@ -546,6 +566,7 @@ class Motor:
         self.ilk = self._bak()
         sekme = "sekme" in sade(istek)
         ekran = self._goster(self.ilk, sekme)
+        takilan: dict[str, int] = {}
         metin, resim, bos, hata, bastan = f"{KURAL}\n\nKULLANICININ İSTEĞİ: {istek}\n\nEKRAN\n{ekran}", None, 0, 0, False
         while r.soru < en_cok:
             r.soru += 1
@@ -566,6 +587,10 @@ class Motor:
                 neden = f"DURDU: {satir.strip()[:160]} → {e}"
                 r.adim.append(neden)
                 bastan = model.kes() is False
+                takilan[neden] = takilan.get(neden, 0) + 1
+                if takilan[neden] >= 3:  # aynı adım aynı nedenle üçüncü kez olmadı
+                    r.yanit = f"İşi bitiremedim: aynı adım üç kez olmadı ({e})."
+                    return r
             except Dur as d:
                 if d.tur == "yeniden_dene":
                     neden = f"KULLANICIYA SORULMADI: reddedilen iş ({d.metin}) görevin kendisi olabilir. Görev metnini yeniden oku ve kullanıcıya sormadan bir kez başka yol dene."

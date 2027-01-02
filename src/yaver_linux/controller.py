@@ -13833,12 +13833,11 @@ class Controller(QObject):
             'role': 'assistant',
             'text': summary,
             'time': stamp,
-            'status': 'done' if status_code == 'bitti' else '',
+            'status': 'done' if getattr(result, 'ok', False) else '',
             'source': 'typed',
             'images': [],
             'sources': [],
             'showSources': False,
-            'details': steps,
             'durationSeconds': duration_s,
             }]
         self._record('masaustu_motoru', f'desktop.run_task bitti ({status_code}, {duration_s:.1f} sn, {len(steps)} adım).')

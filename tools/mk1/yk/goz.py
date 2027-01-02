@@ -282,7 +282,7 @@ def bul(l: list[Oge], ad: str, uygun=lambda o: True) -> list[Oge]:
             y = sade(re.sub(r"\((?:Ctrl|Alt|Shift|F\d+)[^)]*\)$", "", x)) if x else ""
             if not y:
                 continue
-            q = 0 if y == a else 2 if y.startswith(a) else 4 if re.search(rf"\b{re.escape(a)}", y) else 6 if a in y else None
+            q = 0 if y == a else 2 if y.startswith(a) else 4 if re.search(rf"\b{re.escape(a)}", y) else 6 if len(a) > 3 and a in y else None  # "aç", "kaçış"ta da geçer
             if q is not None:
                 puan.setdefault(q + k, []).append(o)
                 break

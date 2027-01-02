@@ -1629,7 +1629,8 @@ class DesktopEngine:
                     }
                 else:
                     self._last_question = None
-            ok = status == "bitti" and not stopped
+            # "zayıf": the engine changed something but could not see the result; that is not a finished task.
+            ok = status == "bitti" and not stopped and res.get("kanit") != "zayıf"
             raw_summary = f" | ham={raw_steps[:20]}" if raw_steps else ""
             self._log("masaustu_motoru", f"Görev {status} ({dur:.2f} sn, {len(steps)} adım): {reply[:160]}{raw_summary}")
             return EngineTaskResult(
