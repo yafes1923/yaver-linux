@@ -2102,8 +2102,8 @@ class LearningStore:
             with self._conn:
                 if chash:
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at) VALUES (?, ?, ?)",
-                        (chash, scope, time.time()),
+                        "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at, kind) VALUES (?, ?, ?, ?)",
+                        (chash, scope, time.time(), str(row_dict.get("kind") or "")),
                     )
                 self._delete_fts_row(lid)
                 self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (lid,))

@@ -466,57 +466,58 @@ class LearningMaintenanceEngine:
                     )
                     cleaned += to_drop
 
-                if cadence in ("weekly", "monthly"):
-                    # Active lessons soft cap (default 200) -> archive lowest-value cleanable records only
-                    act = [dict(r) for r in c.execute("SELECT * FROM learned_lessons WHERE status='active'").fetchall()]
-                    if len(act) > targets["active_lessons"]:
-                        act.sort(key=lambda r: _lesson_utility_score(r, now_ts))
-                        overflow = len(act) - targets["active_lessons"]
-                        for r in act:
-                            if overflow <= 0:
-                                break
-                            if _is_protected_lesson(r) or classify_lesson_protection(r) != "cleanable":
-                                continue
-                            c.execute(
-                                "UPDATE learned_lessons SET status='archived', validity_status='archived', "
-                                "archived_reason='dusuk_degerli_kapasite_arsivleme', updated_at=? WHERE id=?",
-                                (now_ts, r["id"]),
-                            )
-                            self.store._delete_fts_row(r["id"])
-                            archived += 1
-                            overflow -= 1
-
-                    # Active learned skills soft cap (default 100; 67 bundled skills completely separate!)
-                    sk = [dict(r) for r in c.execute(
-                        "SELECT slug, success_count, failure_count, confidence, updated_at, provider_origin "
-                        "FROM learned_skills WHERE status='active'"
-                    ).fetchall()]
-                    if len(sk) > targets["active_skills"]:
-                        sk.sort(key=lambda r: (float(r["confidence"] or 0.5), int(r["success_count"] or 0), float(r["updated_at"] or 0.0)))
-                        overflow = len(sk) - targets["active_skills"]
-                        for r in sk[:overflow]:
-                            c.execute(
-                                "UPDATE learned_skills SET status='archived', validity_status='archived', "
-                                "archived_reason='beceri_kapasite_bakimi', updated_at=? WHERE slug=?",
-                                (now_ts, r["slug"]),
-                            )
-                            archived += 1
-
-                    # App profiles soft cap (default 200)
-                    prof_cnt = c.execute("SELECT COUNT(*) FROM desktop_method_profiles").fetchone()[0]
-                    if prof_cnt > targets["app_profiles"]:
-                        to_drop = prof_cnt - targets["app_profiles"]
+                # Every run keeps the limits, the daily one too: together they are the 300 the learning centre promises.
+                # Active lessons soft cap (default 200) -> archive lowest-value cleanable records only
+                act = [dict(r) for r in c.execute("SELECT * FROM learned_lessons WHERE status='active'").fetchall()]
+                if len(act) > targets["active_lessons"]:
+                    act.sort(key=lambda r: _lesson_utility_score(r, now_ts))
+                    overflow = len(act) - targets["active_lessons"]
+                    for r in act:
+                        if overflow <= 0:
+                            break
+                        if _is_protected_lesson(r) or classify_lesson_protection(r) != "cleanable":
+                            continue
                         c.execute(
-                            "DELETE FROM desktop_method_profiles WHERE id IN ("
-                            "SELECT id FROM desktop_method_profiles ORDER BY (success_count + failure_count) ASC, updated_at ASC LIMIT ?)",
-                            (to_drop,),
+                            "UPDATE learned_lessons SET status='archived', validity_status='archived', "
+                            "archived_reason='dusuk_degerli_kapasite_arsivleme', updated_at=? WHERE id=?",
+                            (now_ts, r["id"]),
                         )
-                        cleaned += to_drop
+                        self.store._delete_fts_row(r["id"])
+                        archived += 1
+                        overflow -= 1
+
+                # Active learned skills soft cap (default 100; 67 bundled skills completely separate!)
+                sk = [dict(r) for r in c.execute(
+                    "SELECT slug, success_count, failure_count, confidence, updated_at, provider_origin "
+                    "FROM learned_skills WHERE status='active'"
+                ).fetchall()]
+                if len(sk) > targets["active_skills"]:
+                    sk.sort(key=lambda r: (float(r["confidence"] or 0.5), int(r["success_count"] or 0), float(r["updated_at"] or 0.0)))
+                    overflow = len(sk) - targets["active_skills"]
+                    for r in sk[:overflow]:
+                        c.execute(
+                            "UPDATE learned_skills SET status='archived', validity_status='archived', "
+                            "archived_reason='beceri_kapasite_bakimi', updated_at=? WHERE slug=?",
+                            (now_ts, r["slug"]),
+                        )
+                        archived += 1
+
+                # App profiles soft cap (default 200)
+                prof_cnt = c.execute("SELECT COUNT(*) FROM desktop_method_profiles").fetchone()[0]
+                if prof_cnt > targets["app_profiles"]:
+                    to_drop = prof_cnt - targets["app_profiles"]
+                    c.execute(
+                        "DELETE FROM desktop_method_profiles WHERE id IN ("
+                        "SELECT id FROM desktop_method_profiles ORDER BY (success_count + failure_count) ASC, updated_at ASC LIMIT ?)",
+                        (to_drop,),
+                    )
+                    cleaned += to_drop
 
                 if cadence == "monthly":
                     # Clean stale tombstones older than 180 days (archived lessons are ONLY permanently
                     # deleted when explicit user opt-in `auto_permanent_delete=True` is enabled!)
-                    c.execute("DELETE FROM deleted_tombstones WHERE deleted_at < ?", (now_ts - 180 * 86400.0,))
+                    # What the user deleted by hand (it carries its kind or "skill:") is remembered for good.
+                    c.execute("DELETE FROM deleted_tombstones WHERE deleted_at < ? AND kind = '' AND content_hash NOT LIKE 'skill:%'", (now_ts - 180 * 86400.0,))
 
         return {"archived": archived, "cleaned": cleaned}
 

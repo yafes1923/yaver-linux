@@ -54,6 +54,28 @@ class RemovedStaysRemoved(unittest.TestCase):
         row = next(s for s in self.skills.list_skills() if s["slug"] == "rapor_yaz")
         self.assertRegex(usage_line(row), r"^Başarı %80 \(4/5 kullanım\) · Son kullanım \d\d\.\d\d\.\d{4} · Kaynak")
 
+    def test_a_year_later_the_deletion_is_still_remembered_and_the_daily_run_keeps_the_limit(self):
+        import time as t
+        from yaver_linux.learning.maintenance import LearningMaintenanceEngine
+        first = self.lesson("Önce kaynak dosyaları oku, sonra raporu yaz.")
+        self.store.permanently_delete_lesson(first["id"])
+        self.skill(); self.skills.delete_skill("rapor_yaz")
+        care = LearningMaintenanceEngine(self.store)
+        care._enforce_capacity(cadence="monthly", now_ts=t.time() + 400 * 86400)
+        self.assertTrue(self.skill().get("tombstone_blocked"))
+        self.assertTrue(self.lesson("Raporu yazmadan önce bütün kaynakları sırayla incele.").get("tombstone_blocked"))
+        now = t.time()
+        self.assertTrue(self.lesson("Uzun listelerde önce başlıkları karşılaştır.", scope_key="ornek")["ok"])
+        with self.store._conn as c:
+            # A copy of a real row for each, so that the test does not have to know every column.
+            names = [r[1] for r in c.execute("PRAGMA table_info(learned_lessons)")]
+            row = dict(zip(names, tuple(c.execute("SELECT * FROM learned_lessons WHERE status='active' LIMIT 1").fetchone())))
+            for i in range(230):
+                new = row | {"id": f"d{i}", "scope_key": f"konu{i}", "content_hash": f"h{i}"}
+                c.execute(f"INSERT INTO learned_lessons({','.join(names)}) VALUES ({','.join('?' * len(names))})", [new[n] for n in names])
+        care._enforce_capacity(cadence="daily", now_ts=now)
+        self.assertEqual(self.store._conn.execute("SELECT COUNT(*) FROM learned_lessons WHERE status='active'").fetchone()[0], 200)
+
 
 class SearchSwitchesOver(unittest.TestCase):
     def run_search(self, answers):
