@@ -14,12 +14,13 @@ import json
 import os
 import platform
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 _LOADED = False
 _LIB: ctypes.CDLL | None = None
 _VERSION: str = ""
 _LOAD_ERROR: str = ""
+_ASK_PYTHON = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
 
 
 def _candidate_lib_path() -> Path:
@@ -109,6 +110,16 @@ def _load() -> ctypes.CDLL | None:
 
         lib.yaver_shannon_entropy.argtypes = [c_void_p, c_size_t]
         lib.yaver_shannon_entropy.restype = c_double
+
+        # File search & Turkish text
+        lib.yaver_find_names.argtypes = [c_char_p, c_size_t, _ASK_PYTHON]
+        lib.yaver_find_names.restype = c_void_p
+
+        lib.yaver_words_in_text.argtypes = [c_char_p, c_size_t, c_char_p, c_size_t]
+        lib.yaver_words_in_text.restype = c_int
+
+        lib.yaver_tr_tokens.argtypes = [c_char_p, c_size_t]
+        lib.yaver_tr_tokens.restype = c_void_p
 
         # Path guard
         lib.yaver_path_is_credential.argtypes = [c_char_p, c_size_t]
@@ -464,6 +475,53 @@ def shannon_entropy(data: bytes | bytearray) -> float | None:
         return None
     raw = bytes(data) if not isinstance(data, bytes) else data
     return float(lib.yaver_shannon_entropy(raw, len(raw)))
+
+
+# ---- File search & Turkish text wrappers ----
+
+def find_names(
+    base: str,
+    needle: str,
+    words: Sequence[str],
+    *,
+    limit: int,
+    max_entries: int,
+    seconds: float,
+    bulky: Sequence[str] | frozenset[str],
+    rank: Callable[[str], int],
+    cancelled: Callable[[], bool],
+) -> dict[str, Any] | None:
+    """Walk `base` without holding the GIL. `rank` is asked only about names Rust cannot fold exactly as Python does."""
+    lib = _load()
+    if lib is None:
+        return None
+
+    def ask(name: int | None, length: int) -> int:
+        return int(cancelled()) if not name else rank(os.fsdecode(ctypes.string_at(name, length)))
+
+    request = json.dumps({"base": base, "needle": needle, "words": list(words), "limit": limit,
+                          "max_entries": max_entries, "seconds": seconds, "bulky": list(bulky)}).encode("ascii")
+    res = _take_str(lib, lib.yaver_find_names(request, len(request), _ASK_PYTHON(ask)))
+    return json.loads(res) if res else None
+
+
+def words_in_text(raw: bytes, words: Sequence[str]) -> list[bool] | None:
+    """Which folded words `raw` holds after `search_text`'s folding; None when Python has to look itself."""
+    lib = _load()
+    if lib is None:
+        return None
+    wb = json.dumps(list(words)).encode("ascii")
+    bits = int(lib.yaver_words_in_text(raw, len(raw), wb, len(wb)))
+    return None if bits < 0 else [bool(bits >> i & 1) for i in range(len(words))]
+
+
+def turkish_tokens(text: str) -> list[str] | None:
+    lib = _load()
+    if lib is None:
+        return None
+    raw = text.encode("utf-8", errors="replace")
+    joined = _take_str(lib, lib.yaver_tr_tokens(raw, len(raw)))
+    return None if joined is None else joined.split()
 
 
 # ---- Path guard wrappers ----

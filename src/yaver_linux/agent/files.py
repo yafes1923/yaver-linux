@@ -145,6 +145,56 @@ def _find_key(name: str) -> str:
     return re.sub(r"[\s_\-.]+", " ", "".join(c for c in plain if not unicodedata.combining(c))).strip()
 
 
+def _name_rank(name: str, needle: str, words: list[str]) -> int:
+    """0: the name holds what was typed, 1: all of its words in any order, -1: neither."""
+    if needle in name.casefold():
+        return 0
+    return 1 if words and all(w in _find_key(name) for w in words) else -1
+
+
+def _find_names(base: str, needle: str, words: list[str], limit: int, cancelled) -> dict[str, Any]:
+    """Level by level, bulky program folders last: a file the user can name is rarely deep inside one of them."""
+    from .. import _native
+    native = _native.find_names(base, needle, words, limit=limit, max_entries=MAX_FIND_ENTRIES, seconds=FIND_SECONDS,
+                                bulky=_BULKY_DIRS, rank=lambda name: _name_rank(name, needle, words), cancelled=cancelled)
+    if native is not None:
+        return native
+    found: list[tuple[int, str, bool]] = []
+    scanned, complete = 0, True
+    until = time.monotonic() + FIND_SECONDS
+    near, bulky = deque([base]), deque()
+    while near or bulky:
+        if cancelled():
+            return {"scanned": scanned, "complete": complete, "cancelled": True, "found": []}
+        if scanned > MAX_FIND_ENTRIES or time.monotonic() > until:
+            complete = False
+            break
+        if sum(1 for rank, _, _ in found if rank == 0) >= limit:
+            break
+        try:
+            with os.scandir(near.popleft() if near else bulky.popleft()) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            name = entry.name
+            if name.startswith("."):
+                continue
+            scanned += 1
+            try:
+                if entry.is_symlink():
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir:
+                (bulky if name in _BULKY_DIRS else near).append(entry.path)
+            if (rank := _name_rank(name, needle, words)) >= 0:
+                found.append((rank, entry.path, is_dir))
+    best = [[path, is_dir] for _, path, is_dir in sorted(found, key=lambda m: m[0])[:limit]]
+    return {"scanned": scanned, "complete": complete, "cancelled": False, "found": best}
+
+
 def _rename_new(source: Path, target: Path) -> bool:
     """rename(2) that fails with FileExistsError instead of writing over; False where the file system does not know it."""
     done = ctypes.CDLL(None, use_errno=True).renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)  # AT_FDCWD, RENAME_NOREPLACE
@@ -728,46 +778,14 @@ class FileOperationService:
             directory, must_exist=True, allow_file=False, root_override=root_override
         ) if directory else (root_override or self.root).resolve()
         boundary = (root_override or self.root).resolve()
-        found: list[tuple[int, str, bool]] = []
-        scanned = 0
         limit_results = max(1, min(MAX_FIND_RESULTS, int(max_results)))
-        words = _find_key(needle).split()
-        until = time.monotonic() + FIND_SECONDS
-        complete = True
-        # Level by level, bulky program folders last: a file the user can name is rarely deep inside one of them.
-        near, bulky = deque([str(base)]), deque()
-        while near or bulky:
-            if cancel_event and cancel_event.is_set():
-                return {"ok": False, "error": "Dosya araması iptal edildi."}
-            if scanned > MAX_FIND_ENTRIES or time.monotonic() > until:
-                complete = False
-                break
-            if sum(1 for rank, _, _ in found if rank == 0) >= limit_results:
-                break
-            try:
-                with os.scandir(near.popleft() if near else bulky.popleft()) as it:
-                    entries = sorted(it, key=lambda e: e.name)
-            except OSError:
-                continue
-            for entry in entries:
-                name = entry.name
-                if name.startswith("."):
-                    continue
-                scanned += 1
-                try:
-                    if entry.is_symlink():
-                        continue
-                    is_dir = entry.is_dir(follow_symlinks=False)
-                except OSError:
-                    continue
-                if is_dir:
-                    (bulky if name in _BULKY_DIRS else near).append(entry.path)
-                if needle in name.casefold():
-                    found.append((0, entry.path, is_dir))
-                elif words and all(w in _find_key(name) for w in words):
-                    found.append((1, entry.path, is_dir))
+        res = _find_names(str(base), needle, _find_key(needle).split(), limit_results,
+                          lambda: bool(cancel_event and cancel_event.is_set()))
+        if res["cancelled"]:
+            return {"ok": False, "error": "Dosya araması iptal edildi."}
+        scanned, complete = res["scanned"], res["complete"]
         matches: list[dict[str, Any]] = []
-        for _, found_path, is_dir in sorted(found, key=lambda m: m[0])[:limit_results]:
+        for found_path, is_dir in res["found"]:
             try:
                 size = 0 if is_dir else os.stat(found_path, follow_symlinks=False).st_size
             except OSError:
@@ -3348,6 +3366,7 @@ class FileOperationService:
         """Bounded, privacy-safe multi-file text search inside the authorized workspace."""
         import fnmatch
         import time
+        from .. import _native
 
         needle = str(query or "").strip()
         if not needle:
@@ -3402,6 +3421,9 @@ class FileOperationService:
             if b"\x00" in raw[:4096]:
                 return  # skip binary files
             files_scanned += 1
+            held = None if case_sensitive else _native.words_in_text(raw, [needle_cmp, *terms])
+            if held and not held[0] and not (len(terms) >= 2 and all(held[1:])):
+                return
             text = raw.decode("utf-8", errors="replace")
             rel = self.display_path(fp, boundary)
             lines = text.splitlines()

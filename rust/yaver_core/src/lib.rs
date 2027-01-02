@@ -4,6 +4,7 @@
 //! with automatic fallback to pure Python when unavailable.
 
 pub mod audit_ring;
+pub mod file_find;
 pub mod file_scan;
 pub mod path_guard;
 pub mod proc_scan;
@@ -11,6 +12,7 @@ pub mod screen_ops;
 pub mod sensitive;
 pub mod ssrf;
 pub mod text_guard;
+pub mod turkish_nlp;
 pub mod typo;
 
 use std::ffi::CString;
@@ -217,6 +219,38 @@ pub extern "C" fn yaver_inspect_bytes(
 pub extern "C" fn yaver_shannon_entropy(data_ptr: *const u8, data_len: usize) -> f64 {
     let data = bytes_from_raw(data_ptr, data_len);
     file_scan::shannon_entropy(data)
+}
+
+// ---- File search exports ----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_find_names(
+    request_ptr: *const u8,
+    request_len: usize,
+    ask: Option<file_find::AskPython>,
+) -> *mut c_char {
+    let request = str_from_raw(request_ptr, request_len);
+    match ask.and_then(|ask| file_find::find_names_json(request, ask)) {
+        Some(found) => into_c_string(found),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_words_in_text(
+    text_ptr: *const u8,
+    text_len: usize,
+    words_ptr: *const u8,
+    words_len: usize,
+) -> i32 {
+    file_find::words_in_text(bytes_from_raw(text_ptr, text_len), str_from_raw(words_ptr, words_len))
+}
+
+// ---- Turkish text exports ----
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yaver_tr_tokens(text_ptr: *const u8, text_len: usize) -> *mut c_char {
+    into_c_string(turkish_nlp::tokens(str_from_raw(text_ptr, text_len)))
 }
 
 // ---- Path guard exports ----

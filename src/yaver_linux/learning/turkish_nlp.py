@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+from .. import _native
+
 _TR_FOLD_MAP = str.maketrans({
     "İ": "i",
     "I": "i",
@@ -122,6 +124,9 @@ def turkish_light_stem(token: str) -> str:
 
 
 def tokenize_turkish(text: str) -> list[str]:
+    native = _native.turkish_tokens(str(text or ""))
+    if native is not None:
+        return native
     folded = normalize_turkish_text(text)
     tokens: list[str] = []
     seen: set[str] = set()
