@@ -30,8 +30,32 @@ def lasting_length(text):
     return found[0] if len(found)==1 else ''
 
 
+_COMPUTER_RE=re.compile(r"(?i)\b(?:bilgisayar|sistem|makine|pc)\w*")
+_CHECKUP_RE=re.compile(r"(?i)\b(?:incele|tara|kontrol\s+et|denetle|analiz\s+et|gözden\s+geçir|teşhis\s+et|sağlık\s+(?:durumu|kontrolü))(?!m[ae]\b)\w*")
+_ABOUT_HEALTH_RE=re.compile(r"(?i)güvenlik|sorun|hata|sağlı|yavaş|performans|genel\s+(?:durum|olarak)|risk")
+_CHECKUP_TASK_RE=re.compile(r"(?i)https?://|\b(?:dosya|klasör|repo|proje|ürün|fiyat|toplam[ıa])\w*")
+
+
+def asks_computer_checkup(query):
+    """"Bilgisayarımı güvenlik ve sorunlar açısından incele": the whole computer, not one file, product or project."""
+    value=str(query or '')
+    return (len(value)<=200 and bool(_COMPUTER_RE.search(value) and _CHECKUP_RE.search(value) and _ABOUT_HEALTH_RE.search(value))
+            and not _CHECKUP_TASK_RE.search(value))
+
+
+# The Yaver page turns these parts into gauges and cards; the formats are the ones rich_content.py accepts.
+CHECKUP_RULE=('Bilgisayar incelemesi: gövde en çok 120 kelime, şu sırayla ve yalnız gerçekten ölçtüklerinle: '
+              '1) tek cümle genel durum; 2) ```yaver-system``` bloğu, içeriği JSON: {"title":"Kaynaklar","metrics":[{"label":"Bellek","value":1.9,"max":2.7,"unit":"GB"},'
+              '{"label":"İşlemci","value":12,"unit":"%"}]}; 3) "## Kritik sorunlar" ve "## Önemli riskler": her madde "- **Ad:** tek kısa cümle"; '
+              'sorun yoksa o başlığı yazma; 4) "## Çözüm önerileri": en çok 3 numaralı adım. '
+              'Günlük, sürüm, yol ve ham ölçümleri yalnız en sondaki ```yaver-details``` bloğuna koy: {"title":"Ayrıntılar","items":[{"label":"...","value":"..."}]}. '
+              'Ölçemediğini "ölçülemedi" diye söyle; "güvenli" veya "temiz" deme.')
+
+
 def response_instructions(voice,values,query,review=False):
     detail=wants_detail(query)
+    if not voice and not detail and asks_computer_checkup(query):
+        return CHECKUP_RULE+' '+CONVERSATION_RULE
     if review and not voice and not detail and values.get('textResponseLength','balanced')!='detailed':
         return REVIEW_RULE+' '+CONVERSATION_RULE
     return _length_rule(voice,values,detail)+' '+CONVERSATION_RULE
@@ -133,6 +157,7 @@ _SENT_RE=re.compile(r"(?<=[.!?…])\s+(?=[A-ZÇĞİÖŞÜ0-9*`(“\"])")
 _HEAD_RE=re.compile(r"^\s*(?:#{1,4}\s+.+|\*\*[^*]{2,80}\*\*\s*:?)\s*$")
 _ACTION_RE=re.compile(r"(?i)yapmal|çözüm|öneri|adım|what to do")
 _RISK_RE=re.compile(r"(?i)risk|etkil")
+_RESULT_RE=re.compile(r"(?i)sonuç|genel\s+durum|özet|kritik")
 _LIST_RE=re.compile(r"^\s*(?:\d+[.)]|[-•*])\s+")
 
 
@@ -179,7 +204,8 @@ def fold_review_answer(text,limit=110):
         if (head and _ACTION_RE.search(head)) or (not action_seen and is_list):
             keep.append(block);continue
         sentences=[s for s in _SENT_RE.split(body) if s.strip()]
-        take=2 if i==0 and not head else 1 if head and _RISK_RE.search(head) else 0
+        # The result stays in sight, with or without a heading of its own.
+        take=2 if i==0 or (head and _RESULT_RE.search(head)) else 1 if head and _RISK_RE.search(head) else 0
         if take==1 and len(sentences)>1 and len(sentences[0].split())<6:take=2
         if take:
             keep.append(((head+'\n') if head else '')+' '.join(sentences[:take]))

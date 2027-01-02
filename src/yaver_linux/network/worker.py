@@ -99,7 +99,9 @@ def main():
                 recent=data.get('recent',False);query=data['query'];kind=data.get('kind','web')
                 found=broker.search(query,kind,recent,data.get('provider','brave'),data.get('endpoint',''),
                                     data.get('configured',False),data.get('force',False),
-                                    serper_configured=bool(data.get('serper_configured',False)))
+                                    serper_configured=bool(data.get('serper_configured',False)),
+                                    exa_configured=bool(data.get('exa_configured')),exa_mode=data.get('exa_mode','lite'),
+                                    tavily_configured=bool(data.get('tavily_configured')),tavily_mode=data.get('tavily_mode','basic'))
                 if kind=='images':
                     result={'text':'Görsel arama sonuçları. Görsellerin içeriği analiz edilmedi; kullanım hakları ayrıca doğrulanmalı.',
                             'sources':[dict(title=h['title'],url=h['url']) for h in found['hits']], 'results':found['hits']}

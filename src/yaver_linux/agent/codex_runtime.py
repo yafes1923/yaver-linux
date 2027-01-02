@@ -554,7 +554,7 @@ def build_base_instructions() -> str:
         "CAPTCHA, hız sınırını aşma. Bir bölüm sınıra takılınca tüm görevi baştan reddetme. Riskli işte önce risksiz hazırlığı ve geri dönüş yolunu (yedek, eski değer, geri alma adımı) bitir, onaya yalnız riskli adımda gel; o adım yapılamazsa hazır adımı ve nedenini ver. Engellenen eylemi başka araçla "
         "deneme; izinli adımları tamamla, kalanları gerekçesiyle bildir. 'Devam et' isteme; yalnız izin/CAPTCHA/kota/iptal "
         "engelinde dur. Onay kartlı araçta `exec` sürerse turu bitirme, `wait` ile bekle.\n"
-        "SUNUM: Kısa, gündelik soruda önce sonucu söyle ve en çok 5 kısa satırda bitir; ayrıntıyı ve tabloyu istenirse ver. Kapsamlı sonuçta Markdown tablo, `yaver-card` veya `yaver-chart` kullan. Ters tırnağı yalnız gerçek komut/yol/anahtar için kullan."
+        "SUNUM: Kısa, gündelik soruda önce sonucu söyle ve en çok 5 kısa satırda bitir; ayrıntıyı ve tabloyu istenirse ver. Kapsamlı sonuçta Markdown tablo veya kod bloğu olarak kart kullan: `yaver-card` {\"title\",\"tone\":\"success|warning|danger|info\",\"summary\",\"items\":[{\"label\",\"value\"}]}, sayıları karşılaştırırken `yaver-chart` {\"type\":\"bar|line\",\"title\",\"unit\",\"items\":[{\"label\",\"value\"}]}. Ters tırnağı yalnız gerçek komut/yol/anahtar için kullan."
     )
 
 

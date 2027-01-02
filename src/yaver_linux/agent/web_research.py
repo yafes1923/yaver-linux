@@ -18,7 +18,7 @@ Security & Privacy Invariants:
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import datetime
 import os
 import re
@@ -94,6 +94,8 @@ def _https(url: str) -> str:
 
 # Kayıtlı sırada bir aramanın yapabileceği en çok sağlayıcı isteği: her sorgu bütün sırayı denerse kota boşa gider.
 MAX_ORDERED_CALLS = 6
+# A provider that has not answered by then gets company; the first one with results wins.
+HEDGE_AFTER_S = 3.0
 
 
 class WebResearchToolService:
@@ -365,22 +367,41 @@ class WebResearchToolService:
             failures: list[str] = []
             # Yalnız kullanıcının asıl sorusu bütün sırayı dener; ek sorgular ilk sağlayıcıyla yetinir. Böylece
             # çalışan tek sağlayıcı sonuncu olsa bile istek sınırı ona sıra gelmeden dolmaz.
-            for name in manual_order if q_item == clean_q else manual_order[:1]:
-                # Çağıran 9 saniyeden sonra beklemiyor; sonucu okunmayacak bir istek kota harcamasın.
-                with order_lock:
-                    if order_calls[0] >= MAX_ORDERED_CALLS or (failures and time.monotonic() - started > 8.0):
+            waiting = list(manual_order if q_item == clean_q else manual_order[:1])
+            running: dict[Any, str] = {}
+            race = ThreadPoolExecutor(max_workers=max(1, len(waiting)), thread_name_prefix="jarvis-wsearch-yedek")
+            try:
+                while waiting or running:
+                    # Hata veren sağlayıcının yerine sıradaki hemen, yanıtı geciken sağlayıcının yanına HEDGE_AFTER_S sonra başlar.
+                    # Çağıran 9 saniyeden sonra beklemiyor; sonucu okunmayacak bir istek kota harcamasın.
+                    if waiting:
+                        with order_lock:
+                            allowed = order_calls[0] < MAX_ORDERED_CALLS and not (failures and time.monotonic() - started > 8.0)
+                            order_calls[0] += allowed
+                        if allowed:
+                            name = waiting.pop(0)
+                            running[race.submit(_ask, name)] = name
+                        else:
+                            waiting.clear()
+                    left = 8.7 - (time.monotonic() - started)
+                    if not running or left <= 0:
                         break
-                    order_calls[0] += 1
-                try:
-                    res = _ask(name)
-                except (ValueError, OSError) as exc:
-                    if getattr(exc, "code", "") == "request_budget":
-                        raise
-                    failures.append(str(exc))
-                    continue
-                if (res or {}).get("hits"):
-                    return res
-                failures.append(f"{PROVIDER_LABELS[name]} sonuç döndürmedi.")
+                    done, _ = wait(running, timeout=min(left, HEDGE_AFTER_S) if waiting else left, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        name = running.pop(fut)
+                        try:
+                            res = fut.result()
+                        except (ValueError, OSError) as exc:
+                            if getattr(exc, "code", "") == "request_budget":
+                                raise
+                            failures.append(str(exc))
+                            continue
+                        if (res or {}).get("hits"):
+                            return res
+                        failures.append(f"{PROVIDER_LABELS[name]} sonuç döndürmedi.")
+                failures += [f"{PROVIDER_LABELS[name]} zamanında yanıt vermedi." for name in running.values()]
+            finally:
+                race.shutdown(wait=False, cancel_futures=True)
             raise ValueError(" ".join(failures)[:600] or "Bu arama için istek sınırına ulaşıldı.")
 
         # Zero-cost authoritative public API fast path for Steam free games / promotions (avoids consuming paid search credits!)
@@ -494,7 +515,7 @@ class WebResearchToolService:
                 and re.search(r"(?i)\b(?:changelog|release\s*notes?|sürüm\s*not|surum\s*not|son\s+sürüm|son\s+surum|güncelleme\s+not|pacman|arch\s+linux|cachyos|flatpak|github\s+release)\b", clean_q)
             ):
                 try:
-                    rel_fb = self.research_software_release(software=clean_q, cancel_event=cancel_event)
+                    rel_fb = self.research_software_release(clean_q, cancel_event=cancel_event)
                     rel_sources = list((rel_fb or {}).get("sources") or [])
                     if rel_sources:
                         ranked_lists.append([
