@@ -685,6 +685,7 @@ ApplicationWindow {
                     item.animate = Qt.binding(function() { return !backend.reducedMotion && !backend.orbPaused && window.visibility !== Window.Minimized && window.visible && window.active })
                     item.fullscreenActive = Qt.binding(function() { return window.yaverFullscreen })
                     item.toggleFullscreenRequested.connect(window.toggleYaverFullscreen)
+                    item.openChatRequested.connect(function() { window.openPage(window.pageKeys[0]) })
                     item.openVoiceSettingsRequested.connect(function() {
                         window._pendingSettingsCategory = 2
                         window.openPage("settings")

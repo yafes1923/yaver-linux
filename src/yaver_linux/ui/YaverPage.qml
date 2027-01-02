@@ -14,6 +14,24 @@ Item {
     readonly property string viewMode: (backend && backend.yaverViewMode === "orb") ? "orb" : "face"
     signal toggleFullscreenRequested()
     signal openVoiceSettingsRequested()
+    signal openChatRequested()
+
+    // While a request runs or its answer is shown, the stage takes the place of the sphere and the face (stage.py).
+    readonly property var stageFeed: backend && backend.stage ? backend.stage : null
+    readonly property bool approvalWaiting: !!(approvalLoader.item && approvalLoader.item.visible)
+    readonly property bool stageOpen: (stageFeed !== null && stageFeed.active) || approvalWaiting
+    readonly property bool engineBusy: !!(backend && backend.desktopEngineBusy)
+    function pickTopic(key) {
+        if (!backend || !backend.sendMessage) return
+        var ready = key === "system" ? "Bilgisayarımın durumunu göster"
+            : key === "security" ? "Bilgisayarımı güvenlik ve sorunlar açısından incele" : ""
+        if (ready.length > 0 && !isBusy) backend.sendMessage(ready)
+        else {  // a running task is not redirected by a tile; the words wait in the box
+            stageComposer.text = ready.length > 0 ? ready : key === "web" ? "İnternette ara: " : key === "files" ? "Dosyalarımda bul: " : "Masaüstünde "
+            stageComposer.forceActiveFocus()
+            stageComposer.cursorPosition = stageComposer.text.length
+        }
+    }
 
     // Real assistant state mapping (zero fake states)
     readonly property string rawVoiceState: (backend && backend.voice) ? String(backend.voice.state || "idle") : "idle"
@@ -188,6 +206,7 @@ Item {
             Rectangle {
                 id: viewSwitcher
                 objectName: "yaverViewSwitcher"
+                visible: !yaverPage.stageOpen
                 height: 34
                 width: viewSwitcherRow.implicitWidth + 8
                 radius: 17
@@ -304,14 +323,56 @@ Item {
             }
         }
 
+        StageTopics {
+            id: topicRow
+            objectName: "stageTopics"
+            anchors { top: topBar.bottom; topMargin: 14; horizontalCenter: parent.horizontalCenter }
+            width: Math.min(parent.width - 48, 780)
+            narrow: yaverPage.height < 720 || yaverPage.width < 700
+            lit: yaverPage.stageFeed ? yaverPage.stageFeed.topics : []
+            engaged: yaverPage.stageOpen
+            onPicked: key => yaverPage.pickTopic(key)
+        }
+
+        Loader {
+            id: approvalLoader
+            objectName: "stageApprovals"
+            anchors { top: topicRow.bottom; topMargin: active && item && item.visible ? 14 : 0; horizontalCenter: parent.horizontalCenter }
+            width: Math.min(parent.width - 48, 860)
+            height: item && item.visible ? Math.min(item.implicitHeight, yaverPage.height * 0.45) : 0
+            active: !!(yaverPage.visible && backend && backend.actions && backend.desktopTasks && backend.packages)
+            source: active ? "TaskActionCard.qml" : ""
+        }
+
+        Loader {
+            id: stageLoader
+            objectName: "yaverStageLoader"
+            anchors { top: approvalLoader.bottom; topMargin: 14; bottom: mixerWarningBanner.top; bottomMargin: 12
+                      left: parent.left; right: parent.right; leftMargin: yaverPage.width < 900 ? 20 : 36; rightMargin: yaverPage.width < 900 ? 20 : 36 }
+            active: yaverPage.stageFeed !== null && yaverPage.stageFeed.active
+            sourceComponent: YaverStage {
+                feed: yaverPage.stageFeed
+                activity: yaverPage.activity
+                onCloseRequested: yaverPage.stageFeed.dismiss()
+                onChatRequested: yaverPage.openChatRequested()
+            }
+        }
+
         // Center Stage: Left Audio Waves + 3D Energy Orb + Right Audio Waves
         Item {
             id: orbStage
-            anchors.top: topBar.bottom
+            anchors.top: topicRow.bottom
             anchors.bottom: mixerWarningBanner.top
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.margins: 12
+
+            // The sphere shrinks away when the stage opens and is not drawn while it is gone.
+            opacity: yaverPage.stageOpen ? 0 : 1
+            scale: yaverPage.stageOpen ? 0.7 : 1
+            visible: opacity > 0.01
+            Behavior on opacity { NumberAnimation { duration: theme.motion * 2; easing.type: Easing.InOutQuad } }
+            Behavior on scale { NumberAnimation { duration: theme.motion * 2; easing.type: Easing.InOutQuad } }
 
             property real phase: 0.0
             property real animDt: 0.022
@@ -321,7 +382,7 @@ Item {
                 id: faceLoader
                 objectName: "yaverHolographicFaceLoader"
                 anchors.fill: parent
-                active: yaverPage.viewMode === "face"
+                active: yaverPage.viewMode === "face" && orbStage.visible
                 visible: active
                 source: "HolographicFaceView.qml"
                 onLoaded: {
@@ -556,7 +617,7 @@ Item {
                 // cannot be seen and only cost processor time.
                 readonly property bool lively: ["speaking", "listening", "thinking"].indexOf(yaverPage.assistantState) >= 0
                 interval: !backend ? 33 : backend.animationQuality === 0 ? 66 : backend.animationQuality === 2 && lively ? 16 : 33
-                running: yaverPage.animate && yaverPage.visible && Qt.application.state === Qt.ApplicationActive
+                running: yaverPage.animate && yaverPage.visible && orbStage.visible && Qt.application.state === Qt.ApplicationActive
                 repeat: true
                 onTriggered: {
                     // Sakin, ağır akış: durumlar arasında küçük hız farkı; ses düzeyi hızı değil
@@ -615,7 +676,7 @@ Item {
                 }
                 Rectangle {
                     objectName: "yaverWarningActionBtn"
-                    visible: backend && backend.voice && (yaverPage.assistantState === "error" ? Boolean(backend.voice.canRetry) : true)
+                    visible: !!(backend && backend.voice && (yaverPage.assistantState !== "error" || backend.voice.canRetry))
                     Accessible.role: Accessible.Button
                     Accessible.name: yaverPage.assistantState === "error" ? "Yeniden dene" : "Sesi Aç"
                     Accessible.onPressAction: activate()
@@ -651,7 +712,9 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.bottomMargin: 16
-            height: yaverPage.showSubtitles && yaverPage.subtitleText.length > 0 ? Math.min(72, subtitleTextItem.implicitHeight + 16) : 0
+            readonly property bool wanted: yaverPage.showSubtitles && (!yaverPage.stageOpen || yaverPage.assistantState === "speaking"
+                                                                     || yaverPage.assistantState === "listening")
+            height: wanted && yaverPage.subtitleText.length > 0 ? Math.min(72, subtitleTextItem.implicitHeight + 16) : 0
             clip: true
             Behavior on height { NumberAnimation { duration: 180 } }
 
@@ -678,15 +741,15 @@ Item {
             anchors.bottom: parent.bottom
             anchors.bottomMargin: yaverPage.width < 900 ? 18 : 26
             height: 58
-            width: dockRow.implicitWidth + 32
+            width: Math.min(parent.width - 36, 880)
             radius: 29
             color: theme.stagePanel
             border.color: Qt.rgba(yaverPage.secondaryColor.r, yaverPage.secondaryColor.g, yaverPage.secondaryColor.b, 0.28)
 
             RowLayout {
                 id: dockRow
-                anchors.centerIn: parent
-                spacing: 12
+                anchors { fill: parent; leftMargin: 8; rightMargin: 14 }
+                spacing: yaverPage.width < 900 ? 7 : 12
 
                 // Primary Microphone Listen/Stop button
                 Rectangle {
@@ -715,6 +778,29 @@ Item {
                     }
                     ToolTip.visible: micMouse.containsMouse
                     ToolTip.text: yaverPage.micActive ? "Dinlemeyi durdur" : "Mikrofonu başlat"
+                }
+
+                // A task can be written here too, without leaving the page
+                TextField {
+                    id: stageComposer
+                    objectName: "stageComposer"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 120
+                    implicitHeight: 40
+                    Accessible.name: "Yaver'e görev yaz"
+                    placeholderText: yaverPage.isBusy && backend && backend.canRedirectTurn ? "Görevi yönlendir…" : "Yaver'e görev ver…"
+                    placeholderTextColor: theme.stageMuted
+                    color: theme.stageText
+                    selectByMouse: true
+                    font.pixelSize: 14
+                    leftPadding: 14; rightPadding: 14
+                    background: Rectangle {
+                        radius: 20
+                        color: theme.stageTop
+                        border.width: stageComposer.activeFocus ? 1.5 : 1
+                        border.color: stageComposer.activeFocus ? theme.stageAccent : theme.stageBorder
+                    }
+                    onAccepted: if (text.trim().length > 0 && backend && backend.sendMessage && backend.sendMessage(text)) text = ""
                 }
 
                 // Mute / Unmute real audio output toggle
@@ -763,6 +849,7 @@ Item {
                                 if (backend.voice.active) backend.voice.stop("explicit_stop", "yaver_page")
                             }
                             if (backend.busy) { if (backend.voice && backend.voice.continuous) backend.cancelCurrentResponse(); else backend.cancelResponse() }
+                            if (yaverPage.engineBusy && backend.stopDesktopEngine) backend.stopDesktopEngine()
                             if (backend.packages && backend.packages.busy && backend.packages.cancel) backend.packages.cancel()
                             if (backend.actions && backend.actions.busy && backend.actions.cancel) backend.actions.cancel()
                         }
@@ -770,7 +857,7 @@ Item {
                     implicitWidth: stopLbl.implicitWidth + 24
                     color: stopMouse.containsMouse ? theme.stageButtonHover : theme.stageButton
                     border.color: theme.stageBorder
-                    opacity: (yaverPage.isBusy || yaverPage.assistantState === "speaking" || yaverPage.micActive) ? 1.0 : 0.45
+                    opacity: (yaverPage.isBusy || yaverPage.engineBusy || yaverPage.assistantState === "speaking" || yaverPage.micActive) ? 1.0 : 0.45
                     Text {
                         id: stopLbl
                         anchors.centerIn: parent
@@ -865,7 +952,10 @@ Item {
     // Esc exits fullscreen cleanly
     Shortcut {
         sequence: "Escape"
-        enabled: yaverPage.visible && yaverPage.fullscreenActive
-        onActivated: yaverPage.toggleFullscreenRequested()
+        enabled: yaverPage.visible && (yaverPage.fullscreenActive || (yaverPage.stageFeed !== null && yaverPage.stageFeed.active))
+        onActivated: {
+            if (yaverPage.stageFeed !== null && yaverPage.stageFeed.active) yaverPage.stageFeed.dismiss()
+            else yaverPage.toggleFullscreenRequested()
+        }
     }
 }

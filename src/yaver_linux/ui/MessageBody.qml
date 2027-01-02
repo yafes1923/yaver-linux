@@ -12,6 +12,7 @@ ColumnLayout {
     property bool plain: false
     property bool streaming: false
     property var verifiedSources: []
+    property var blocks: null  // blocks that are already parsed; then `message` is not read
     // Optional chat-wide single-video playback coordination (bound by ChatPanel/controller)
     property string activeVideoId: ""
     property string _localActiveVideoId: ""
@@ -30,6 +31,7 @@ ColumnLayout {
     readonly property string themeKey: (typeof backend !== "undefined" && backend) ? backend.themeName : "obsidian"
     readonly property var segments: {
         void(themeKey)
+        if (blocks) return blocks
         if (!needsRichBlocks || typeof backend === "undefined" || !backend) return []
         return backend.richMessageBlocks(message, showSources, streaming)
     }

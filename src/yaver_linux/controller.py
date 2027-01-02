@@ -397,6 +397,7 @@ class Controller(QObject):
         self._orb_tool_active = False
         self.toolText = ''
         self._activity = None
+        self._stage = None
         self._home = None
         self._authenticated = False
         self._models = []
@@ -490,6 +491,7 @@ class Controller(QObject):
             quota_ledger=self._quota_ledger,
             on_build_progress=lambda _st: QTimer.singleShot(0, self.desktopEngineChanged.emit),
             audit_log=lambda cat, msg: self._recordOnGui.emit(cat, msg),
+            on_step=lambda step: self._stage.engine_step(step) if self._stage is not None else None,
         )
         self._desktop_engine.set_mode('tam' if self._mode is Mode.ROOT else 'oneri')
         self._desktopEngineDone.connect(self._on_desktop_engine_done)
@@ -7608,6 +7610,14 @@ class Controller(QObject):
         return self._activity
 
     @Property(QObject, constant=True)
+    def stage(self):
+        """The current request and its answer as the Yaver page shows them (stage.py)."""
+        if self._stage is None:
+            from .stage import Stage
+            self._stage = Stage(self, self)
+        return self._stage
+
+    @Property(QObject, constant=True)
     def home(self):
         """What the empty conversation shows (home.py)."""
         if self._home is None:
@@ -8328,6 +8338,8 @@ class Controller(QObject):
         self.setAutoFallbackOrder(order)
 
     def _on_runtime_tool_executed(self, record):
+        if self._stage is not None:
+            self._stage.tool_executed(record)
         if getattr(self, '_orb_tool_active', False):
             self._orb_tool_active = False
             self.stateChanged.emit()
@@ -13635,7 +13647,8 @@ class Controller(QObject):
     @Property(bool, notify=desktopEngineChanged)
     def desktopEngineBusy(self) -> bool:
         eng = getattr(self, '_desktop_engine', None)
-        return bool(eng is not None and eng.busy)
+        # The waiting row is there before the task's thread has taken the engine.
+        return bool(eng is not None and (eng.busy or getattr(self, '_desktop_engine_bubble', None) is not None))
 
     @Property(str, notify=desktopEngineChanged)
     def pendingDesktopEngineTask(self) -> str:

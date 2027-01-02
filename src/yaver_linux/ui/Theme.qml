@@ -76,9 +76,13 @@ QtObject {
     // reads like the terracotta/red of critical states.
     readonly property color info: pick("#22D3EE", "#39d9eb", "#1F5A82")
     // The full-screen Yaver page stays dark in every theme; only its dark theme follows the surfaces above.
-    readonly property color stageTop: pick("#13171A", "#030712", "#030712")
-    readonly property color stageMid: pick("#1B2023", "#061024", "#061024")
-    readonly property color stageBottom: pick("#13171A", "#02040a", "#02040a")
+    readonly property color stageTop: pick("#0A0C0E", "#030712", "#030712")
+    readonly property color stageMid: pick("#101417", "#061024", "#061024")
+    readonly property color stageBottom: pick("#0A0C0E", "#02040a", "#02040a")
+    readonly property color stageCard: pick("#171C1F", "#0b1326", "#0b1326")
+    readonly property color stageText: "#E7EBE8"
+    readonly property color stageMuted: "#A8B3AE"
+    readonly property color stageAccent: pick("#22D3EE", "#39d9eb", "#22D3EE")
     readonly property color stagePanel: pick("#21272A", "#0b1326", "#0b1326")
     readonly property color stageButton: pick("#2B3337", "#111c33", "#111c33")
     readonly property color stageButtonQuiet: pick("#262D31", "#0f172a", "#0f172a")
