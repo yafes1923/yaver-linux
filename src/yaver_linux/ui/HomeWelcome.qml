@@ -8,6 +8,7 @@ Item {
     readonly property var alert: home.alert
     readonly property var work: home.work
     readonly property var chat: home.chat
+    readonly property var m: backend.metrics || ({})
     readonly property bool quiet: !alert.title && !work.title && !chat.id
     readonly property bool narrow: width < 520
     readonly property int gutter: narrow ? 0 : 128
@@ -141,7 +142,76 @@ Item {
             wrapMode: Text.Wrap
             color: SharedTheme.textSecondary; font.pixelSize: SharedTheme.fontBody
         }
-        Item { width: 1; height: welcome.height < 420 ? 16 : 30 }
+        Item { width: 1; height: welcome.height < 420 ? 16 : 26 }
+        // The computer right now: the same readings as the hardware page, taken anyway.
+        Grid {
+            id: gauges
+            objectName: "homeGauges"
+            visible: welcome.height >= 420 && !!welcome.m.available
+            width: parent.width; columns: welcome.narrow ? 3 : 5; columnSpacing: 20; rowSpacing: 14
+            Repeater {
+                model: [
+                    { name: "İşlemci", value: welcome.m.cpu, unit: "%" },
+                    { name: "Ekran kartı", value: (welcome.m.gpu || {}).usage, unit: "%" },
+                    { name: "Bellek", value: welcome.m.ram, unit: "%" },
+                    { name: "Disk", value: welcome.m.disk, unit: "%" },
+                    { name: "Sıcaklık", value: welcome.m.cpuTemp, unit: "°" }]
+                delegate: Item {
+                    id: gauge
+                    required property var modelData
+                    objectName: "homeGauge_" + modelData.name
+                    readonly property bool known: typeof modelData.value === "number" && isFinite(modelData.value)
+                    readonly property real share: known ? Math.max(0, Math.min(1, modelData.value / 100)) : 0
+                    width: (gauges.width - gauges.columnSpacing * (gauges.columns - 1)) / gauges.columns; height: 58
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button
+                    Accessible.name: modelData.name + ": " + reading.text
+                    Accessible.onPressAction: welcome.home.open("hardware")
+                    Keys.onReturnPressed: welcome.home.open("hardware")
+                    Keys.onSpacePressed: welcome.home.open("hardware")
+                    Text { text: gauge.modelData.name; color: gaugeTap.containsMouse || gauge.activeFocus ? SharedTheme.text : SharedTheme.muted; font.pixelSize: SharedTheme.fontSmall }
+                    Text {
+                        id: reading
+                        y: 18
+                        text: !gauge.known ? "—" : gauge.modelData.unit === "%" ? "%" + Math.round(gauge.modelData.value) : Math.round(gauge.modelData.value) + " °C"
+                        color: SharedTheme.text; font.pixelSize: SharedTheme.fontHeading; font.weight: Font.Medium
+                    }
+                    Rectangle {
+                        y: 50; width: parent.width; height: 3; radius: 1.5; color: SharedTheme.controlFirm
+                        Rectangle {
+                            width: parent.width * gauge.share; height: 3; radius: 1.5
+                            color: gauge.share >= .9 ? SharedTheme.danger : gauge.share >= .75 ? SharedTheme.warning : SharedTheme.accent
+                        }
+                    }
+                    MouseArea { id: gaugeTap; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: welcome.home.open("hardware") }
+                }
+            }
+        }
+        Flow {
+            objectName: "homeStates"
+            visible: welcome.height >= 420
+            width: parent.width; spacing: 20; topPadding: 16
+            Repeater {
+                model: welcome.home.states
+                delegate: Text {
+                    id: stateText
+                    required property var modelData
+                    objectName: "homeState_" + modelData.name
+                    readonly property bool lit: stateTap.containsMouse || activeFocus
+                    textFormat: Text.PlainText
+                    text: modelData.name + ": " + modelData.text
+                    color: modelData.tone === "warning" ? SharedTheme.warning : modelData.tone === "accent" ? SharedTheme.accent : lit ? SharedTheme.text : modelData.tone === "off" ? SharedTheme.muted : SharedTheme.textSecondary
+                    font.pixelSize: SharedTheme.fontSmall; font.underline: lit
+                    activeFocusOnTab: true
+                    Accessible.role: Accessible.Button; Accessible.name: text
+                    Accessible.onPressAction: welcome.home.open(modelData.name)
+                    Keys.onReturnPressed: welcome.home.open(modelData.name)
+                    Keys.onSpacePressed: welcome.home.open(modelData.name)
+                    MouseArea { id: stateTap; anchors { fill: parent; margins: -6 } hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: welcome.home.open(stateText.modelData.name) }
+                }
+            }
+        }
+        Item { width: 1; height: welcome.height < 420 ? 0 : 22 }
         Entry {
             objectName: "homeAlert"
             visible: !!welcome.alert.title

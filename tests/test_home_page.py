@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from yaver_linux.home import alert, greeting, last_chat, when, work
+from yaver_linux.home import alert, greeting, last_chat, when, work, states
 from yaver_linux.memory_store import MemoryStore
 from yaver_linux.time_format import TURKEY_TZ
 
@@ -66,6 +66,19 @@ class WorkTest(unittest.TestCase):
         self.assertEqual(work(**rows)["title"], "Avukata yaz")
         self.assertIn("1 iş daha sürüyor", work(**rows)["note"])
         self.assertNotIn("Avukat", str(work(**rows | {"private": True})))
+
+
+class StateTest(unittest.TestCase):
+    def test_facts_only_and_an_unwatched_computer_is_not_called_fine(self):
+        bare = dict(issues=[], guard=True, tasks=[], update="", learning={})
+        said = lambda **more: {s["name"]: s["text"] for s in states(**bare | more)}
+        self.assertEqual(said()["Güvenlik"], "Uyarı yok")
+        self.assertEqual(said(guard=False)["Güvenlik"], "İzleme kapalı")
+        rows = [{"domain": "security"}, {"domain": "health"}, {"domain": "security", "false_positive": True}]
+        self.assertEqual((said(issues=rows)["Güvenlik"], said(issues=rows)["Sistem"]), ("1 uyarı", "1 uyarı"))
+        self.assertEqual(said(tasks=[{"status": "running"}, {"status": "active"}])["Görevler"], "1 çalışıyor")
+        self.assertEqual(said(update="0.5.0")["Yaver"], "0.5.0 hazır")
+        self.assertNotIn("Öğrenme", said())
 
 
 class ChatTest(unittest.TestCase):
@@ -127,6 +140,16 @@ def run():
     press(find("homeOffer_1")); box = find("messageComposer")
     assert box.property("text") == "Bilgisayarım neden yavaş?" and box.hasActiveFocus() and not c.busy and c.chatModel.rowCount() == 0
     box.setProperty("text", "")
+    # The computer now, from the readings that are taken anyway; each opens the page that deals with it.
+    c._metrics = {"available": True, "cpu": 12.4, "gpu": {}, "ram": 71, "disk": 93, "cpuTemp": 54.2}; c.metricsChanged.emit(); rest(.3)
+    assert "%12" in said("homeGauge_İşlemci") and "%93" in said("homeGauge_Disk") and "54 °C" in said("homeGauge_Sıcaklık")
+    assert "—" in said("homeGauge_Ekran kartı"), "what is not measured is not shown as zero"
+    assert "Uyarı yok" in find("homeState_Güvenlik").property("text") and find("homeState_Öğrenme") and find("homeState_Yaver")
+    if os.environ.get("FOTO"): win.resize(1180, 780); rest(.5); win.grabWindow().save(os.environ["FOTO"])
+    opened = []; c.notificationNavigateRequested.connect(lambda *a: opened.append(a))
+    press(find("homeGauge_Bellek")); assert opened == [("hardware", "")], opened
+    win.setProperty("page", 0); rest(.3); press(find("homeState_Güvenlik")); assert opened[1:] == [("security", "")], opened
+    win.setProperty("page", 0); rest(.3)
     # A chat was stored: its title shows, and can be hidden for good.
     c.memory.configure(True, True, False); rest(.3)
     c.memory.request(dict(op="append", conversation="x", messages=[dict(role="user", text="Doktor randevusu"), dict(role="assistant", text="Tamam")])); rest(.5)
