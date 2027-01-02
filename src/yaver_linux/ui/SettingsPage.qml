@@ -347,17 +347,6 @@ Rectangle {
                             UiSwitch { objectName: "startAtLogin"; text: "Oturum açıldığında Yaver'i başlat"; checked: backend.startAtLogin; onToggled: backend.setStartAtLogin(checked) }
                             UiSwitch { objectName: "startInBackground"; text: "Otomatik başlangıçta arka planda aç"; checked: backend.startInBackground; onToggled: backend.setStartInBackground(checked) }
                             UiSwitch { objectName: "closeToTray"; text: "Pencereyi kapatınca sistem tepsisine al"; checked: backend.closeToTray; onToggled: backend.setCloseToTray(checked) }
-                            UiSwitch { objectName: "startupVoiceGreeting"; text: "Yaver penceresi gün içinde ilk kez açıldığında sesli karşıla"; checked: backend.startupVoiceGreeting; onToggled: backend.setStartupVoiceGreeting(checked) }
-                            Text {
-                                objectName: "startupVoiceGreetingStatus"
-                                Layout.fillWidth: true
-                                text: backend.voice.enabled || !backend.startupVoiceGreeting
-                                    ? backend.startupVoiceGreetingStatus
-                                    : "Etkin ancak Sesli Asistan kapalı olduğu için sesli karşılama çalışmayacak."
-                                color: theme.muted
-                                font.pixelSize: 12
-                                wrapMode: Text.WordWrap
-                            }
                             Text { Layout.fillWidth: true; visible: text.length > 0; text: backend.desktopStartupError; color: theme.warning; wrapMode: Text.WordWrap }
                             ActionButton { objectName: "reopenSetupWizard"; compact: true; text: "Kurulum sihirbazını aç"; visible: typeof setupWizard !== "undefined"; onClicked: setupWizard.reopen() }
                         }

@@ -252,12 +252,18 @@ SurfaceCard {
             checked: backend.startupVoiceGreeting
             onToggled: backend.setStartupVoiceGreeting(checked)
         }
+        Text {
+            objectName: "startupVoiceGreetingStatus"
+            Layout.fillWidth: true; wrapMode: Text.WordWrap
+            text: backend.voice.enabled || !backend.startupVoiceGreeting
+                ? backend.startupVoiceGreetingStatus
+                : "Etkin ancak Sesli Asistan kapalı olduğu için sesli karşılama çalışmayacak."
+            color: theme.muted; font.pixelSize: 12
+        }
         Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; color: theme.muted; font.pixelSize: 12; text: "Bir seçeneği kapatmak o anki seslendirmeyi durdurur ve bekleyen sesli bildirimleri siler. Pencereyi X ile kapatmak sesi susturur; tepsi, Muhafız ve zamanlanmış görevler çalışmaya devam eder." }
         UiCheck { id: detailed; objectName: "showAdvancedVoiceSettings"; text: "Detaylı ayarları göster"; checked: false }
         ColumnLayout {
             objectName: "advancedVoiceSettings"; visible: detailed.checked; Layout.fillWidth: true; spacing: 12
-            Text { text: "Konuşma motoru"; color: theme.textSecondary }
-            UiCombo { label: "Konuşma motoru"; objectName: "ttsEngineSelector"; Layout.fillWidth: true; model: ["Pocket TTS Turkish · Varsayılan", "Piper · Yedek", "Google Chirp 3 HD · Doğal Bulut"]; currentIndex: backend.voice.ttsEngine === "chirp3" ? 2 : (backend.voice.ttsEngine === "piper" ? 1 : 0); onActivated: backend.voice.selectEngine(currentIndex === 2 ? "chirp3" : (currentIndex === 0 ? "pocket" : "piper"), backend.voice.pocketVoice) }
             UiCombo { label: "Pocket sesi"; objectName: "pocketVoiceSelector"; Layout.fillWidth: true; visible: backend.voice.ttsEngine === "pocket"; model: ["male_1", "male_2", "male_3", "female_1", "female_2", "female_3"]; currentIndex: Math.max(0,model.indexOf(backend.voice.pocketVoice)); onActivated: backend.voice.selectEngine("pocket",currentText) }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.engineStatus; color: theme.muted }
             Text { text: "Konuşma tanıma motoru"; color: theme.textSecondary }
@@ -279,7 +285,6 @@ SurfaceCard {
                 Text { text: "Mikrofon aygıtı"; color: theme.textSecondary }
                 UiCombo { label: "Mikrofon aygıtı"; id: input; objectName: "voiceInputDevice"; Layout.fillWidth: true; model: backend.voice.inputs; currentIndex: indexOfValue(backend.voice.inputDevice); textRole: "name"; valueRole: "id"; onActivated: backend.voice.selectInputDevice(currentValue || "") }
             }
-            Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.microphoneStatus; color: theme.muted }
             Text { Layout.fillWidth: true; wrapMode: Text.WordWrap; text: backend.voice.setupStatus; color: theme.warning }
             Text { Layout.fillWidth: true; wrapMode: Text.Wrap; visible: advancedModels.checked; text: "Whisper model klasörü (faster-whisper, çok dilli)"; color: theme.muted; font.pixelSize: 12 }
             SettingInput { id: stt; visible: advancedModels.checked; Layout.fillWidth: true; text: backend.voice.sttModel; placeholderText: "Yerel model klasörünün tam yolu" }
