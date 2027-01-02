@@ -2,6 +2,23 @@
 
 Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [Semantik Sürümleme (`vX.Y.Z`)](https://semver.org/lang/tr/) kurallarını izler.
 
+## [Yayınlanmadı]
+
+### Yenilikler
+- **Yaver sekmesi:** Kürenin yerini canlı sahne aldı; açılan uygulama, arama, sonuç ve görev adımları sahnede görünür.
+- **İlk kurulum:** Yalnız zorunlu dört adım (Kur, Yapay zekâ, Arama, Hazır). İlk kurulumda "Atla" ve "Sonra devam et" yok; Ayarlar'dan açılan tam sihirbazda duruyor.
+- **Genel Bakış:** İşlemci, ekran kartı, bellek, disk ve sıcaklık canlı; güvenlik, sistem, görev, sürüm ve öğrenme durumu tek satırda. Ölçülemeyen değer "—" görünür.
+- **Güncelleme bildirimi:** Zorunlu sürüm eski sürümü kilitler; istenmeyen isteğe bağlı sürüm bir daha sorulmaz.
+
+### Güvenlik ve Düzeltmeler
+- **Onay:** Yanıtlanmayan soruda ileti gönderilmez. "Kalıcı olarak sil" artık her zaman sorulur.
+- **Kurulum sihirbazı:** 0.4.1'de görünmeyen Arama ve Özet sayfaları geri geldi. Eksik sistem paketleri tek seferde kurulur; `pkexec` olmayan Debian'da uçbirim yolu verilir.
+- **MK v1:** Başka pencereye yazılmaz, öne gelmeyen pencere hazır sayılmaz, görülmeyen sonuç "tamam" diye bildirilmez, aynı hata üç kez olursa görev durur. Adıyla istenen site ve hücre biçimlendirme gereksiz yere sorulmaz. Yanıt vermeyen onay denetçisi görev sonuna kadar ret sayılmaz.
+- **Arama:** Yavaş sağlayıcı beklenmeden yedeğe geçilir. Bilgisayar incelemesi yanıtı sonuç bölümünü korur.
+- **Öğrenme:** Silinen ya da kapatılan kayıt geri gelmez; 200 ders ve 100 beceri sınırı her bakımda korunur. Kartta başarı oranı, son kullanım ve kaynak görünür.
+- **Ayarlar:** "Hakkında" en sonda; sesli karşılama ve ses motoru tek yerde.
+- **Güncelleme:** `openssl` yoksa "bozuk imza" yerine gerçek neden söylenir.
+
 ## [0.4.1] - 2026-12-31
 
 ### Güvenlik ve Düzeltmeler
