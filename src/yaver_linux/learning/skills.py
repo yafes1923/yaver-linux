@@ -10,6 +10,7 @@ Security & quality invariants:
 """
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ from .bundled_skills import (
     USER_SKILL_CATEGORIES,
     build_skill_plain_fields,
 )
+from ..time_format import TURKEY_TZ
 from .env_adapter import EnvironmentProfile
 from .store import GENERIC_WORKFLOW_STEMS, LearningStore, obsolete_method
 from .turkish_nlp import normalize_turkish_text, tokenize_turkish, turkish_light_stem
@@ -98,6 +100,17 @@ _FORBIDDEN_CAP_TOKENS = (
     "security_policy",
     "disable_guardian",
 )
+
+
+def usage_line(skill: dict[str, Any]) -> str:
+    """Success rate from counted uses, last use and where the skill comes from; empty for one that was never used."""
+    good, bad = int(skill.get("success_count") or 0), int(skill.get("failure_count") or 0)
+    parts = [f"Başarı %{round(100 * good / (good + bad))} ({good}/{good + bad} kullanım)"] if good + bad else []
+    if last := float(skill.get("last_used_at") or 0.0):
+        parts.append("Son kullanım " + datetime.fromtimestamp(last, TURKEY_TZ).strftime("%d.%m.%Y"))
+    if skill.get("origin") == "learned":
+        parts.append("Kaynak: doğrulanmış görevler")
+    return " · ".join(parts)
 
 
 class SkillCompiler:
@@ -228,6 +241,8 @@ class SkillCompiler:
 
         now = time.time()
         with self.store._lock:
+            if self.store._conn.execute("SELECT 1 FROM deleted_tombstones WHERE content_hash = ?", (f"skill:{clean_slug}",)).fetchone():
+                return {"ok": False, "tombstone_blocked": True, "reason": "Kullanıcının sildiği beceri kendiliğinden geri gelmez."}
             existing = self.store._conn.execute(
                 "SELECT version, success_count FROM learned_skills WHERE slug = ?",
                 (clean_slug,),
@@ -417,11 +432,11 @@ class SkillCompiler:
                 self.store._conn.execute(
                     """
                     UPDATE learned_skills
-                    SET success_count=?, failure_count=?, consecutive_failures=?, confidence=?,
+                    SET success_count=?, failure_count=?, consecutive_failures=?, confidence=?, last_used_at=?,
                         status=?, needs_revalidation=?, revalidation_reason_tr=?, updated_at=?
                     WHERE slug=?
                     """,
-                    (succ, fail, consec_fail, conf, new_status, 1 if needs_reval else 0, reval_reason, time.time(), clean),
+                    (succ, fail, consec_fail, conf, time.time(), new_status, 1 if needs_reval else 0, reval_reason, time.time(), clean),
                 )
         return {
             "ok": True,
@@ -500,12 +515,13 @@ class SkillCompiler:
         clean = str(slug or "").strip().lower()
         if not self.is_bundled_slug(clean):
             return {"ok": False, "reason": "Bu beceri hazır kütüphaneye ait değil."}
-        self.delete_skill(clean)
+        self.delete_skill(clean, for_good=False)
         self.store.clear_bundled_skill_evolution(clean)
         self.store.set_bundled_skill_enabled(clean, True)
         return {"ok": True, "slug": clean}
 
-    def delete_skill(self, slug: str) -> bool:
+    def delete_skill(self, slug: str, *, for_good: bool = True) -> bool:
+        """`for_good`: the user does not want it; the same work done again must not bring it back."""
         clean = str(slug or "").strip().lower()
         if self.is_mandatory_core_slug(clean):
             return False
@@ -515,6 +531,9 @@ class SkillCompiler:
                 return False
             with self.store._conn:
                 self.store._conn.execute("DELETE FROM learned_skills WHERE slug = ?", (clean,))
+                if for_good:
+                    self.store._conn.execute("INSERT OR REPLACE INTO deleted_tombstones(content_hash, deleted_at) VALUES (?, ?)",
+                                             (f"skill:{clean}", time.time()))
         p = Path(row["skill_path"])
         try:
             if p.parent.is_dir() and p.parent.parent.resolve() == self.skills_root.resolve():
@@ -678,6 +697,7 @@ class SkillCompiler:
                 ),
                 "created_at": float(r["created_at"]),
                 "updated_at": float(r["updated_at"]),
+                "last_used_at": float(r["last_used_at"] or 0.0),
             }
             item.update(build_skill_plain_fields(item))
             out.append(item)
@@ -713,6 +733,7 @@ class SkillCompiler:
                 ).casefold()
                 if sq not in hay:
                     continue
+            sk["usage_tr"] = usage_line(sk)
             ck = str(sk.get("user_category_key") or "personal_skills")
             if ck not in buckets:
                 ck = "personal_skills"

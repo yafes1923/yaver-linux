@@ -80,6 +80,15 @@ Rectangle {
             textFormat: Text.PlainText
         }
 
+        Text {
+            objectName: "skillUsage_" + skillItemCard.skId
+            visible: text.length > 0
+            Layout.fillWidth: true
+            text: String(modelData.usage_tr || "")
+            color: theme.muted; font.pixelSize: 12
+            wrapMode: Text.WordWrap; textFormat: Text.PlainText
+        }
+
         // Örnek kullanıcı komutu
         Rectangle {
             visible: Boolean(modelData.example_command_tr)

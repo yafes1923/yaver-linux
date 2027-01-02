@@ -942,7 +942,9 @@ class SharedLearningRuntimeBridge:
                     "SELECT * FROM learned_lessons WHERE id=? AND status='active'",
                     (str(lid),),
                 ).fetchone()
-            if row is None or int(row["use_count"]) < 3:
+            # Uses that failed are no proof; the working ones must also outweigh them.
+            worked = int(row["use_count"]) - int(row["failure_count"] or 0) if row is not None else 0
+            if worked < 3 or worked <= 2 * int(row["failure_count"] or 0):
                 continue
             raw_slug = _re.sub(r"[^a-z0-9]+", "_", str(row["scope_key"] or "").lower()).strip("_")[:40]
             if len(raw_slug) < 3:
@@ -968,7 +970,7 @@ class SharedLearningRuntimeBridge:
                 rollback_tr="Salt okunur adımlar değişiklik yapmaz; dosya değişikliği varsa önceki içeriği geri yükle.",
                 provider_origin=episode.provider or "shared",
                 auto_activate=True,
-                verified_success_count=int(row["use_count"]),
+                verified_success_count=worked,
             )
 
     def read_only_tool_dispatch(self, tool_name: str, params: dict[str, Any]) -> dict[str, Any]:

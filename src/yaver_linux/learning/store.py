@@ -816,6 +816,7 @@ class LearningStore:
                 ("os_fingerprint", "TEXT NOT NULL DEFAULT ''"),
                 ("last_used_at", "REAL NOT NULL DEFAULT 0.0"),
             ],
+            "deleted_tombstones": [("kind", "TEXT NOT NULL DEFAULT ''")],
             "guardian_behavior_profiles": [
                 ("drift_flagged_at", "REAL NOT NULL DEFAULT 0.0"),
                 ("drift_reason_tr", "TEXT NOT NULL DEFAULT ''"),
@@ -1475,8 +1476,9 @@ class LearningStore:
             # Anti-resurrection check: if user deleted this exact lesson, NEVER resurrect automatically!
             if source_origin != "user_direct":
                 tomb = self._conn.execute(
-                    "SELECT content_hash FROM deleted_tombstones WHERE content_hash = ?",
-                    (chash,),
+                    # The same subject in other words is the same deleted lesson.
+                    "SELECT content_hash FROM deleted_tombstones WHERE content_hash = ? OR (kind = ? AND scope_key = ? AND scope_key <> '')",
+                    (chash, kind, clean_scope),
                 ).fetchone()
                 if tomb is not None:
                     return {"ok": False, "tombstone_blocked": True, "reason": "Kullanıcı tarafından silinen ders diriltilmedi."}
@@ -1490,6 +1492,9 @@ class LearningStore:
                 (kind, clean_scope),
             ).fetchone()
 
+            if (existing is not None and source_origin != "user_direct" and existing["status"] == "disabled"
+                    and existing["validity_status"] not in ("low_success_disabled", "disproven")):
+                return {"ok": False, "id": existing["id"], "reason": "Kullanıcının kapattığı ders yeni sözlerle yeniden açılmadı."}
             if existing is not None:
                 same_meaning = (
                     existing["content_hash"] == chash
@@ -2043,8 +2048,8 @@ class LearningStore:
             with self._conn:
                 if row["content_hash"]:
                     self._conn.execute(
-                        "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at) VALUES (?, ?, ?)",
-                        (row["content_hash"], row["scope_key"], time.time()),
+                        "INSERT OR REPLACE INTO deleted_tombstones(content_hash, scope_key, deleted_at, kind) VALUES (?, ?, ?, ?)",
+                        (row["content_hash"], row["scope_key"], time.time(), row["kind"]),
                     )
                 self._delete_fts_row(row["id"])
                 self._conn.execute("DELETE FROM learned_lessons WHERE id = ?", (row["id"],))
