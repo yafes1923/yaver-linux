@@ -121,6 +121,7 @@ class SystemPackages(unittest.TestCase):
             return SimpleNamespace(stdout=iter(lines), wait=lambda: code)
         with mock.patch.object(system_packages, "manager", return_value="apt"), \
                 mock.patch.object(system_packages, "can_install", return_value=True), \
+                mock.patch.object(system_packages.os, "access", return_value=True), \
                 mock.patch.object(system_packages, "present", return_value=there):
             return system_packages.install("screen", lambda *_: None, run=run), calls
 
