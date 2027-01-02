@@ -61,6 +61,17 @@ backend.close(); app.processEvents(); print("tamam", flush=True); os._exit(0)
 '''
 
 
+class MissingOpensslTests(unittest.TestCase):
+    def test_without_openssl_the_update_is_refused_and_the_real_reason_is_said(self):
+        from unittest import mock
+        from yaver_linux import release_trust_root as root
+        with mock.patch.object(root, "find_openssl", side_effect=RuntimeError("yok")):
+            ok, why = root.verify_manifest_signature(b'{"version": "9"}', b"x", trusted_keys={"a": "pem"})
+        self.assertFalse(ok)
+        self.assertIn("openssl", why)
+        self.assertNotIn("bozuk", why)
+
+
 class UpdateNoticeTests(unittest.TestCase):
     def test_notice_in_the_real_window(self):
         env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software", "PYTHONPATH": str(ROOT / "src"),

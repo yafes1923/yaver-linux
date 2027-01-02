@@ -245,6 +245,11 @@ def verify_manifest_signature(
     except Exception:
         return False, "Sürüm manifestosu çözümlenemedi."
 
+    try:
+        find_openssl()
+    except RuntimeError:  # refused all the same, but nothing is wrong with the signature
+        return False, "İmza denetlenemedi: bu bilgisayarda openssl kurulu değil. Kurduktan sonra yeniden deneyin."
+
     for cid, pem in candidates:
         if verify_ed25519_signature(canon, signature_blob, pem) or verify_ed25519_signature(
             manifest_bytes, signature_blob, pem
