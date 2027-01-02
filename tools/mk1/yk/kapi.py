@@ -8,7 +8,7 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_plus
 
 from .goz import ETKIN, GORUNUR, ISARETLI, SECILI, TUR, VAR, YAZILIR, Ekran, Oge, gizli, sade, tarayici
 from .pencere import AYRAC
@@ -750,6 +750,23 @@ def _hedef_yol_adaylari(r: Ortam | None, ek: str = "") -> list[str]:
     return cik
 
 
+# Adıyla söylenince sorulmadan açılan siteler ve gerçek adresleri; listede olmayan her site sorulur.
+SITELER: dict[str, tuple[str, ...]] = {
+    "youtube": ("youtube.com", "m.youtube.com"), "google": ("google.com", "google.com.tr"), "gmail": ("gmail.com", "mail.google.com"),
+    "facebook": ("facebook.com",), "instagram": ("instagram.com",), "twitter": ("x.com", "twitter.com"), "linkedin": ("linkedin.com",),
+    "whatsapp": ("web.whatsapp.com", "whatsapp.com"), "telegram": ("web.telegram.org", "telegram.org"), "discord": ("discord.com",),
+    "reddit": ("reddit.com",), "github": ("github.com",), "gitlab": ("gitlab.com",), "stackoverflow": ("stackoverflow.com",),
+    "wikipedia": ("wikipedia.org", "tr.wikipedia.org", "en.wikipedia.org"), "vikipedi": ("wikipedia.org", "tr.wikipedia.org"),
+    "netflix": ("netflix.com",), "spotify": ("spotify.com", "open.spotify.com"), "twitch": ("twitch.tv",), "steam": ("store.steampowered.com",),
+    "amazon": ("amazon.com.tr", "amazon.com"), "trendyol": ("trendyol.com",), "hepsiburada": ("hepsiburada.com",), "sahibinden": ("sahibinden.com",),
+    "donanimhaber": ("donanimhaber.com", "forum.donanimhaber.com"), "technopat": ("technopat.net",), "eksisozluk": ("eksisozluk.com",),
+    "edevlet": ("turkiye.gov.tr",), "chatgpt": ("chatgpt.com",), "flathub": ("flathub.org",), "cachyos": ("cachyos.org",), "debian": ("debian.org",),
+}
+SITE_ARAMA = {"youtube.com": ("results", "search_query"), "m.youtube.com": ("results", "search_query"), "google.com": ("search", "q"),
+              "google.com.tr": ("search", "q"), "github.com": ("search", "q"), "reddit.com": ("search", "q"), "tr.wikipedia.org": ("w/index.php", "search"),
+              "amazon.com.tr": ("s", "k"), "trendyol.com": ("sr", "q"), "hepsiburada.com": ("ara", "q")}
+
+
 def kritik_sistem_yetki(hedef: str = "", komut: str = "") -> Karar | None:
     """1. Sistem dosyası veya yetki yükseltme."""
     if komut and (m := YORUMLAYICI.search(komut)):
@@ -759,21 +776,17 @@ def kritik_sistem_yetki(hedef: str = "", komut: str = "") -> Karar | None:
     return None
 
 
-_BELGE_SOZU = r"(hücre|metin|metn|paragraf|karakter|sayfa|yazı|tablo|sütun|satır|koşullu|sayı|tarih|grafik|resim|cell|text|paragraph|character|page|conditional|table|column|row|number|painter)\w*"
-BELGE_BICIMI = re.compile(rf"\b{_BELGE_SOZU}\W+(\w+\W+)?(biçimlendir|format)\w*|\bformat\w*\W+{_BELGE_SOZU}")
-DISK_SOZU = re.compile(r"\b(disk|sürücü|usb|bölüm|birim|aygıt|kart|bellek|drive|volume|partition|device|/dev)", re.I)
-
-
-def _belge_bicimi(x: str) -> str:
-    """“Hücreleri Biçimlendir” belgenin görünümüdür, diski silmez; yazıda disk sözü geçiyorsa hiçbir şey elenmez."""
-    return x if DISK_SOZU.search(x) else BELGE_BICIMI.sub(" ", x)
+# Belgenin görünümünü değiştiren düğmelerin tam adları. Başka tek söz bile varsa bu sayılmaz: “Resim Arşivi biçimlendirilecek” bir diski anlatabilir.
+BELGE_BICIMI = re.compile(
+    r"(?:(?:(?:hücre(?:ler)?i?|hucre(?:ler)?i?|metni|metin|paragrafı?|paragrafi|sayfayı|sayfayi|tabloyu) (?:biçimlendirme|bicimlendirme|biçimlendir|bicimlendir)"
+    r"|(?:koşullu|kosullu) (?:biçimlendirme|bicimlendirme)|format (?:cells?|text|paragraph|page|table)|conditional formatting|text formatting|format painter)[\s.…:]*)+", re.I)
 
 
 def kritik_kalici_silme(hedef: str, kalici: bool = False, yazi: str = "") -> Karar | None:
     """2. Kalıcı silme (Çöp Kutusu'na taşıma geri alınabilirdir, burada sorulmaz)."""
     if kalici:
         return Karar(sor=f"{hedef} kalıcı silinecek", tur="kalici_silme", hedef=sade(hedef))
-    if yazi and KALICI_SIL_YAZI.search(" ".join(_belge_bicimi(x) for x in bicimler(yazi))):
+    if yazi and not BELGE_BICIMI.fullmatch(sade(yazi).strip()) and KALICI_SIL_YAZI.search(" ".join(bicimler(yazi))):
         return Karar(sor=f"Kalıcı silme ya da veri yok etme işlemi: “{kes(hedef, 80)}”", ek=f"Metin: {kes(yazi, 1000)}", tur="kalici_silme", hedef=sade(hedef))
     return None
 
@@ -1471,18 +1484,25 @@ class Kapi:
 
     @staticmethod
     def _istenen_site(ad: str, istek: str) -> bool:
-        """Kullanıcı siteyi adıyla söyledi: “YouTube'da aç” → youtube.com. Adresin içinde başka bir adres varsa (yönlendirme) sayılmaz."""
-        m = re.fullmatch(r"(?:[a-z0-9\-]+\.)*?([a-z0-9\-]{4,})\.(?:com|org|net|(?:com|org|net|gov|edu)\.tr)(?::443)?((?:[/?#].*)?)", ad)
-        if not m or re.search(r"//|%2f|%3a|:|@|\\", m[2], re.I):
+        """Kullanıcı bilinen bir siteyi adıyla söyledi: “YouTube'da aç” → youtube.com. Yalnız sitenin giriş sayfası ya da
+        sözleri istekte geçen araması sayılır; benzer ad, başka uzantı, başka sayfa ve ek bilgi taşıyan adres sorulur."""
+        m = re.fullmatch(r"(?:www\.)?([a-z0-9.\-]+)(?:/([^?#]*))?(?:\?([^#]*))?", ad)
+        siteler = {a for a, yerler in SITELER.items() if m and m[1] in yerler}
+        if not siteler:
             return False
         duz = lambda x: unicodedata.normalize("NFD", sade(x).replace("ı", "i")).encode("ascii", "ignore").decode()
-        site = m[1].replace("-", "")
-        for p in parcalar(istek):
-            s = re.findall(r"[a-z0-9]+", duz(p))
-            for i in range(len(s)):
-                if any((b := "".join(s[i:j])) == site or (b.startswith(site) and len(b) <= len(site) + 4) for j in range(i + 1, min(i + 4, len(s) + 1))):
-                    return True
-        return False
+        soz = [re.findall(r"[a-z0-9]+", duz(p)) for p in parcalar(istek)]
+        # Ek, adın tamamından sonra gelir: “youtubeda”. Adın eksiği (“youtub”) listede yoktur.
+        if not any((b := "".join(s[i:j])).startswith(site) and len(b) <= len(site) + 4
+                   for site in siteler for s in soz for i in range(len(s)) for j in range(i + 1, min(i + 4, len(s) + 1))):
+            return False
+        if not m[2] and m[3] is None:
+            return True
+        yol, alan = SITE_ARAMA.get(m[1], ("", ""))
+        if not yol or (m[2] or "").rstrip("/") != yol or not (m[3] or "").startswith(alan + "=") or re.search(r"[&;]", m[3]):
+            return False
+        aranan = unquote_plus(m[3][len(alan) + 1:])
+        return not re.search(r"[./:@\\%]", aranan) and sozleri_istekte(duz(aranan), duz(istek))
 
     @staticmethod
     def adres(metin: str, istek: str) -> Karar:

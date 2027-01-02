@@ -13,7 +13,7 @@ Denemeler Debian 13 dizüstünde (KDE Wayland, 2 çekirdek, 2,7 GB bellek) ekran
 | Onay | Yanıtlanmayan soruda ileti gidebiliyordu | Yanıt yoksa gönderilmez |
 | Onay | "Kalıcı olarak sil" düğmesi sorulmadan geçebiliyordu | Her zaman sorulur |
 | MK v1 | Başka pencereye yazma, yanlış kısa ad eşleşmesi, görülmeden "tamam" | Hedef denetlenir; kanıtı zayıf sonuç tamam sayılmaz |
-| MK v1 | Adıyla istenen site için gereksiz soru | Sorulmaz; benzer adlı ya da yönlendiren adres yine sorulur |
+| MK v1 | Adıyla istenen site için gereksiz soru | Bilinen sitelerin giriş ve arama sayfası sorulmaz; benzer adlı, yönlendiren ya da bilgi taşıyan adres sorulur |
 | Güncelleme | İsteğe bağlı sürüm yeniden soruluyordu | "Bu sürümü istemiyorum" denen sürüm bir daha sorulmaz |
 | Öğrenme | Silinen kayıt geri gelebiliyordu; sınır haftada bir uygulanıyordu | Kalıcı hatırlanır; 200 ders ve 100 beceri sınırı her bakımda korunur |
 | Arama | Yavaş sağlayıcı bütün aramayı bekletiyordu | 3 saniye sonra yedeğe geçilir |

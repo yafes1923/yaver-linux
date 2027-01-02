@@ -13,7 +13,7 @@ Bu dosya [Keep a Changelog](https://keepachangelog.com/tr/1.1.0/) düzenini ve [
 ### Güvenlik ve Düzeltmeler
 - **Onay:** Yanıtlanmayan soruda ileti gönderilmez. "Kalıcı olarak sil" artık her zaman sorulur.
 - **Kurulum sihirbazı:** 0.4.1'de görünmeyen Arama ve Özet sayfaları geri geldi. Eksik sistem paketleri tek seferde kurulur; `pkexec` olmayan Debian'da uçbirim yolu verilir.
-- **MK v1:** Başka pencereye yazılmaz, öne gelmeyen pencere hazır sayılmaz, görülmeyen sonuç "tamam" diye bildirilmez, aynı hata üç kez olursa görev durur. Adıyla istenen site ve hücre biçimlendirme gereksiz yere sorulmaz. Yanıt vermeyen onay denetçisi görev sonuna kadar ret sayılmaz.
+- **MK v1:** Başka pencereye yazılmaz, öne gelmeyen pencere hazır sayılmaz, görülmeyen sonuç "tamam" diye bildirilmez, aynı hata üç kez olursa görev durur. Adıyla istenen bilinen sitelerin giriş ve arama sayfası ile hücre biçimlendirme gereksiz yere sorulmaz; başka her adres sorulur. Yanıt vermeyen onay denetçisi görev sonuna kadar ret sayılmaz.
 - **Arama:** Yavaş sağlayıcı beklenmeden yedeğe geçilir. Bilgisayar incelemesi yanıtı sonuç bölümünü korur.
 - **Öğrenme:** Silinen ya da kapatılan kayıt geri gelmez; 200 ders ve 100 beceri sınırı her bakımda korunur. Kartta başarı oranı, son kullanım ve kaynak görünür.
 - **Ayarlar:** "Hakkında" en sonda; sesli karşılama ve ses motoru tek yerde.

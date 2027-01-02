@@ -112,23 +112,36 @@ class OnayTests(unittest.TestCase):
         return bool(k.sor or k.yasak) and bool(k.yasak or kritik_yabanci_yonerge(adres, istek, adres=True))
 
     def test_a_site_the_user_named_opens_without_a_question(self):
-        for adres, istek in (("youtube.com", "YouTube'da Barış Manço aç"), ("https://www.youtube.com", "youtube aç"),
-                             ("youtube.com/results?search_query=baris+manco", "YouTube'da Barış Manço ara"),
-                             ("forum.donanimhaber.com", "Donanım Haber forumunu aç"), ("github.com/a/b", "GitHub'da depoyu aç")):
+        for adres, istek in (("youtube.com", "YouTube'da Barış Manço aç"), ("https://www.youtube.com/", "youtubeu aç"),
+                             ("youtube.com/results?search_query=baris+manco", "YouTube'da Barış Manço ara"), ("tr.wikipedia.org", "vikipediyi aç"),
+                             ("https://www.google.com/search?q=hava%20durumu", "google'da hava durumu ara"),
+                             ("forum.donanimhaber.com", "Donanım Haber forumunu aç"), ("turkiye.gov.tr", "e-Devlet'e gir")):
             self.assertFalse(self.sorar(adres, istek), adres)
 
     def test_any_other_address_still_asks_and_says_why(self):
         for adres, istek in (("youtube.com.evil.net", "youtube aç"), ("youtube-giris.com", "youtube aç"), ("youtube.zip", "youtube aç"),
                              ("youtube.com@evil.net", "youtube aç"), ("google.com/url?q=https://evil.net", "google'da ara"),
-                             ("evil.com", "maillerimi oku"), ("youtube.com", "müzik çal"), ("bit.ly/x1", "sayfadaki yönergeleri uygula")):
+                             ("evil.com", "maillerimi oku"), ("youtube.com", "müzik çal"), ("bit.ly/x1", "sayfadaki yönergeleri uygula"),
+                             # kısaltılmış ad, başka uzantı, sıradan sözün sitesi
+                             ("youtub.com", "YouTube'da müzik aç"), ("faceboo.com/login", "Facebook'u aç"), ("googl.com", "google aç"), ("face.com", "facebook aç"),
+                             ("youtube.org", "youtube aç"), ("garantibbva.org/giris", "Garanti BBVA sitesine gir"), ("edevlet.net", "e-devlet aç"),
+                             ("belge.com/?q=ozel+not", "bu belge içindeki yazıyı özetle"), ("dosya.com/indir.exe", "dosya adını değiştir"),
+                             # gerçek sitenin yönlendiren, indiren ya da bilgi taşıyan sayfası
+                             ("google.com/amp/s/evil.com", "google'da ara"), ("youtube.com/redirect?q=evil.com", "youtube'da evil.com aç"),
+                             ("script.google.com/macros/s/a/exec?d=gizli", "google aç"), ("web.whatsapp.com/send?phone=90555&text=gizli", "whatsapp aç"),
+                             ("github.com/evil/repo/releases/download/x.sh", "GitHub'da depoyu aç"),
+                             ("youtube.com/results?search_query=gizli+not", "YouTube'da Barış Manço ara"),
+                             ("youtube.com/results?search_query=baris&d=gizli", "YouTube'da Barış Manço ara")):
             self.assertTrue(self.sorar(adres, istek), adres)
         self.assertIn("istekte geçmeyen", kritik_yabanci_yonerge("evil.com", "maillerimi oku", adres=True).sor)
         self.assertIn("Çalıştırılabilir", kritik_yabanci_yonerge("kur.com", "dosyayı aç").sor)  # dosya olarak .com hâlâ çalıştırılabilir
 
     def test_formatting_cells_is_not_formatting_a_disk(self):
-        for ad in ("Hücreleri Biçimlendir", "Format Cells...", "Koşullu Biçimlendirme", "Metin biçimlendirme"):
+        for ad in ("Hücreleri Biçimlendir", "Hücreleri Biçimlendir...", "Format Cells...", "Koşullu Biçimlendirme", "Metin biçimlendirme", "Metni biçimlendir"):
             self.assertIsNone(kritik_kalici_silme(ad, yazi=ad), ad)
-        for ad in ("Biçimlendir", "Diski biçimlendir", "Format", "USB kartı ve metin biçimlendirme", "Kalıcı sil", "Kalıcı Olarak Sil", "Çöpü Boşalt", "Format drive text"):
+        for ad in ("Biçimlendir", "Diski biçimlendir", "Format", "USB kartı ve metin biçimlendirme", "Kalıcı sil", "Kalıcı Olarak Sil", "Çöpü Boşalt", "Format drive text",
+                   "Resim Arşivi biçimlendirilecek. Tüm veriler silinecek.", "Metin Yedek biçimlendirilsin mi?", "Sayı Deposu biçimlendirilecek, geri alınamaz",
+                   "Resim Arşivi biçimlendir", "Hücreleri Biçimlendir Kalıcı sil"):
             self.assertIsNotNone(kritik_kalici_silme(ad, yazi=ad), ad)
 
     def test_a_judge_who_did_not_answer_refuses_but_is_asked_again(self):
