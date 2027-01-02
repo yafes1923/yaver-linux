@@ -10,6 +10,7 @@ import subprocess
 import time
 import psutil
 from PySide6.QtCore import qVersion
+from .system_packages import family_manager
 from .telemetry import read_text, system_root
 from .time_format import TURKEY_TZ
 
@@ -1035,9 +1036,8 @@ def detect_environment(partitions=None, exists=None):
 def software_info(release=None, which=shutil.which, partitions=None, exists=None):
     release = platform.freedesktop_os_release() if release is None else release
     distro = release.get('ID', '')
-    family = {distro, *release.get('ID_LIKE', '').split()}
-    candidates = [('arch', 'pacman'), ('debian', 'apt'), ('fedora', 'dnf')]
-    manager = next((binary for base, binary in candidates if base in family and which(binary)), '')
+    manager = family_manager(release)
+    manager = manager if manager and which(manager) else ''
     env = detect_environment(partitions=partitions, exists=exists)
     return {'pythonVersion':platform.python_version(), 'qtVersion':qVersion(), 'distribution': release.get('PRETTY_NAME', 'Bilinmiyor'), 'id': distro,
             'kernel': platform.release(), 'desktop': os.environ.get('XDG_CURRENT_DESKTOP', 'Bilinmiyor'),

@@ -2838,7 +2838,7 @@ UiDialog {
                                     objectName: "wizardInstallMissing"
                                     text: wizard.wiz && wizard.wiz.installBusy ? "Kuruluyor…" : "Eksikleri kur"
                                     enabled: !!wizard.wiz && !wizard.wiz.installBusy
-                                    onClicked: wizard.wiz.installRecommendedMissing()
+                                    onClicked: wizard.wiz.installSetupParts()
                                 }
                             }
                         }
@@ -3167,7 +3167,7 @@ UiDialog {
                 quiet: true
                 enabled: !(wizard.wiz && wizard.wiz.installBusy)
                 onClicked: {
-                    if (wizard.wiz) wizard.wiz.finish()
+                    if (wizard.wiz) wizard.wiz.skip()
                     wizard.close()
                 }
             }

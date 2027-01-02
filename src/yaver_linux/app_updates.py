@@ -134,6 +134,10 @@ WHEEL_INSTALL_GUIDANCE_TR = (
 PENDING_MARKER = ".yaver-update-pending"
 DEFER_HOURS = 24
 
+# Güncelleme öncesindeki Python paketleri; sanal ortamın içinde, çünkü sabit bağ yalnız aynı diskte kurulur.
+PACKAGE_BACKUPS = ".yaver-yedek"
+PACKAGES_LEFT_TR = " Python paketleri önceki hâline döndürülemedi; Yaver açılmazsa uçbirimde çalıştırın: {}/kur.sh --geri-al"
+
 RESCUE_WAIT_S = 30.0
 # Kurtarmayı, yedekteki eski sürüm değil, bunu bilen sürümün kendi kodu yapar.
 RESCUE_DIR = "kurtarici"
@@ -427,6 +431,25 @@ def _read_version_from_source_tree(root: Path) -> str:
     return ""
 
 
+def _site_packages(venv: Path) -> Path:
+    return venv / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}" / "site-packages"
+
+
+def _link_tree(src: Path, dst: Path) -> None:
+    """Sabit bağla kopyalar: yer kaplamaz. pip ve uv dosyayı yerinde değiştirmez, silip yenisini koyar; yedek bozulmaz."""
+    def link(a: str, b: str) -> None:
+        try:
+            os.link(a, b)
+        except OSError:  # bağ kurulamayan disk
+            shutil.copy2(a, b)
+
+    shutil.copytree(src, dst, symlinks=True, copy_function=link)
+
+
+def _lock_files(root: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in (root / "packaging" / "kilit").glob("*.txt")}
+
+
 class AppUpdateManager:
     """Yaver Linux uygulama sürüm denetimi, imza doğrulaması, yedekleme, kurulum ve geri alma yöneticisi."""
 
@@ -446,6 +469,10 @@ class AppUpdateManager:
     ) -> None:
         self._app_root_explicit = app_root is not None
         self.app_root = Path(app_root).resolve() if app_root is not None else project_root()
+        # Yaver başka bir sanal ortamdan açıldıysa kur.sh da onu güncellemeli.
+        own_venv = app_root is None and sys.prefix != sys.base_prefix
+        self.venv = Path(sys.prefix) if own_venv else self.app_root / ".venv"
+        self._package_note = ""
         default_state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local" / "state"))) / "yaver-linux"
         self.state_dir = Path(state_dir).resolve() if state_dir is not None else default_state
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1125,8 +1152,13 @@ class AppUpdateManager:
                 shutil.copy2(src, dst)
             backed_up.append(entry)
 
+        site = _site_packages(self.venv)
+        if site.is_dir():
+            _link_tree(site, self.venv / PACKAGE_BACKUPS / backup_dir.name / site.parent.name)
+
         meta = {
             "previous_version": previous_version,
+            "venv": str(self.venv) if site.is_dir() else "",
             "created_at": utc_now_iso(),
             "app_root": str(self.app_root),
             "entries": backed_up,
@@ -1148,6 +1180,39 @@ class AppUpdateManager:
             shutil.rmtree(old, ignore_errors=True)
         return backup_dir
 
+    def _prune_packages(self, keep: str) -> None:
+        folder = self.venv / PACKAGE_BACKUPS
+        for old in folder.iterdir() if folder.is_dir() else ():
+            if old.name != keep:
+                shutil.rmtree(old, ignore_errors=True)
+
+    def _restore_packages(self, backup_dir: Path, venv: Path) -> bool:
+        """Paket klasörünü yedekten yeniden kurup yerine koyar. Yedek tüketilmez: hangi adımda kesilirse kesilsin yinelenir.
+        Arada paket klasörü bir an yoktur; kurtarıcı yalnız standart kitaplıkla çalıştığı için bundan etkilenmez."""
+        site = _site_packages(venv)
+        saved = venv / PACKAGE_BACKUPS / backup_dir.name / site.parent.name
+        if not saved.is_dir():
+            return False  # ortam yeniden kurulmuş ya da Python sürümü değişmiş
+        new, old = site.with_name(".site-packages.yaver-new"), site.with_name(".site-packages.yaver-old")
+        for stale in (new, old):
+            if stale.exists():
+                shutil.rmtree(stale)
+        _link_tree(saved, new)
+        if site.exists():
+            os.replace(site, old)
+        os.replace(new, site)
+        shutil.rmtree(old, ignore_errors=True)
+        return True
+
+    def _correct_install_records(self) -> None:
+        """kur.sh yeni sürümün kaydına bakıp "paketler güncel" demesin; özet kaydı da kurulu paketleri göstersin."""
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "yaver-linux"
+        (state / "install-fingerprint").unlink(missing_ok=True)
+        locks = _lock_files(self.app_root)
+        if locks and (state / "kilit").is_dir():
+            for name, data in locks.items():
+                (state / "kilit" / name).write_bytes(data)
+
     def _restore_from_backup(self, backup_dir: Path) -> str:
         meta_path = backup_dir / "backup-meta.json"
         if not meta_path.is_file():
@@ -1155,6 +1220,7 @@ class AppUpdateManager:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         files_dir = backup_dir / "files"
         entries = list(meta.get("entries") or [])
+        other_locks = _lock_files(files_dir) != _lock_files(self.app_root)
         for entry in entries:
             if entry == "yaver":
                 continue
@@ -1188,6 +1254,11 @@ class AppUpdateManager:
                     shutil.rmtree(stale, ignore_errors=True)
                 elif stale.exists() or stale.is_symlink():
                     stale.unlink()
+        venv = str(meta.get("venv") or "")
+        returned = bool(venv) and self._restore_packages(backup_dir, Path(venv))
+        self._package_note = "" if returned or not (venv or other_locks) else PACKAGES_LEFT_TR.format(self.app_root)
+        if returned or other_locks:
+            self._correct_install_records()
         # Eski sürümün başlatıcısı işareti tanımaz: önce işaret kalkar, başlatıcı en son değişir.
         self._clear_pending()
         if "yaver" in entries and (files_dir / "yaver").is_file():
@@ -1372,6 +1443,7 @@ class AppUpdateManager:
                     "created_at": utc_now_iso(),
                 }
                 self._save_state()
+                self._prune_packages(backup_dir.name)
 
                 _prog(0.75, f"Yaver Linux {info.available_version} kuruluyor…")
                 # Yedek hazır: kısmi uygulama hatasında da geri dönüş yapılabilmesi için
@@ -1433,7 +1505,7 @@ class AppUpdateManager:
                 try:
                     restored = self._restore_from_backup(backup_dir)
                     rolled_back = True
-                    rb_note = f" Önceki sürüm ({restored}) otomatik geri yüklendi; kullanıcı verileri korundu."
+                    rb_note = f" Önceki sürüm ({restored}) otomatik geri yüklendi; kullanıcı verileri korundu.{self._package_note}"
                 except Exception as rb_exc:
                     rb_note = f" Otomatik geri alma sırasında ek hata: {rb_exc}"
             self._append_history({
@@ -1458,7 +1530,8 @@ class AppUpdateManager:
     def _run_kur_sh(self, env: dict[str, str], lock_fd: int, timeout: float = 900) -> None:
         # Kilit kur.sh'ye de geçer: Yaver ölse bile kur.sh bitmeden kurtarma başlamaz.
         proc = subprocess.Popen(
-            ["bash", str(self.app_root / "kur.sh"), "--guncelle", "--no-models", "--no-desktop", "--no-services"],
+            ["bash", str(self.app_root / "kur.sh"), "--guncelle", "--no-models", "--no-desktop", "--no-services",
+             *([] if self.venv == self.app_root / ".venv" else ["--venv", str(self.venv)])],
             cwd=str(self.app_root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, pass_fds=(lock_fd,), start_new_session=True,
         )
@@ -1537,7 +1610,7 @@ class AppUpdateManager:
                 restart_required=True,
                 message_tr=(
                     f"Yaver Linux {restored} sürümüne güvenle geri döndürüldü. "
-                    "Hesaplarınız, hafızanız, öğrenme verileriniz ve ayarlarınız korundu."
+                    f"Hesaplarınız, hafızanız, öğrenme verileriniz ve ayarlarınız korundu.{self._package_note}"
                 ),
             )
         except Exception as exc:
@@ -1580,7 +1653,8 @@ def main(argv: list[str]) -> int:
     root = Path(argv[1]).resolve()
     try:
         backup_dir = Path((root / PENDING_MARKER).read_text(encoding="utf-8").splitlines()[0])
-        restored = AppUpdateManager(app_root=root, state_dir=backup_dir.parent.parent).recover_interrupted_update()
+        manager = AppUpdateManager(app_root=root, state_dir=backup_dir.parent.parent)
+        restored = manager.recover_interrupted_update()
     except FileNotFoundError as exc:
         if not (root / PENDING_MARKER).exists():
             return 0
@@ -1593,7 +1667,7 @@ def main(argv: list[str]) -> int:
         print(f"Yarım kalan güncelleme geri alınamadı: {exc}", file=sys.stderr)
         return 1
     if restored:
-        print(f"Yarım kalan güncelleme geri alındı; Yaver Linux {restored} açılıyor.", file=sys.stderr)
+        print(f"Yarım kalan güncelleme geri alındı; Yaver Linux {restored} açılıyor.{manager._package_note}", file=sys.stderr)
     return 0
 
 

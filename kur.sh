@@ -139,6 +139,8 @@ fi
 
 SUGGEST_REC=()
 SUGGEST_OPT=()
+EKSIK=""  # son söz buna bakar
+ekle() { [[ -z "$1" ]] || EKSIK="${EKSIK:+$EKSIK, }$1"; }
 
 # --- Hata yakalama: hangi adımda düştüğünü ve çözüm önerisini göster ---
 CURRENT_STEP="0"
@@ -195,6 +197,7 @@ if [[ $ROLLBACK_MODE -eq 1 ]]; then
   fi
   SNAP_TARGET="$(realpath "$LATEST_LINK")"
   info "Yedek: $SNAP_TARGET"
+  rm -f "$YAVER_STATE_DIR/install-fingerprint"  # önce: yarıda kesilirse sonraki kurulum paketleri güncel sanmasın
   if [[ -f "$SNAP_TARGET/requirements.txt" && -x "$VENV/bin/python" ]]; then
     if [[ "${YAVER_OFFLINE_ROLLBACK:-0}" == "1" ]]; then
       ok "Sanal ortam yedek listesi doğrulandı (çevrimdışı mod; kullanıcı verileri korundu)"
@@ -222,7 +225,6 @@ if [[ $ROLLBACK_MODE -eq 1 ]]; then
     mkdir -p "$YAVER_STATE_DIR"
     cp -f "$SNAP_TARGET/installed-extras" "$EXTRAS_FILE"
   fi
-  rm -f "$YAVER_STATE_DIR/install-fingerprint"
   ok "Kişisel veriler (hafıza, konuşmalar, ayarlar) hiç değiştirilmeden korundu."
   exit 0
 fi
@@ -340,7 +342,8 @@ if [[ $UPDATE_MODE -eq 1 && -x "$VENV/bin/python" ]]; then
 fi
 
 begin_step 2 "Python sanal ortamı"
-venv_python_ok() { [[ -x "$VENV/bin/python" ]] && "$VENV/bin/python" -c 'import sys, encodings, venv' >/dev/null 2>&1; }
+# Sistemin Python'u yükselince (Arch'ta sık) ortam açılır ama paket klasörü eski sürümün adıyla kalır: o da bozuk sayılır.
+venv_python_ok() { [[ -x "$VENV/bin/python" ]] && "$VENV/bin/python" -c 'import os, sys, sysconfig, encodings, venv; sys.exit(not os.path.isdir(sysconfig.get_path("purelib")))' >/dev/null 2>&1; }
 if [[ -e "$VENV" ]] && ! venv_python_ok; then
   BROKEN="$VENV.bozuk-$(date +%Y%m%d-%H%M%S)"
   mv -- "$VENV" "$BROKEN"
@@ -446,7 +449,7 @@ if [[ $WITH_POCKET -eq 1 ]]; then
   POCKET_DIR="$YAVER_DATA_HOME/yaver-linux/pocket-tts"
   PY312="$(command -v python3.12 || true)"
   if [[ -z "$PY312" ]]; then
-    warn "Pocket TTS için python3.12 gerekli; Piper kullanılacak"
+    warn "Pocket TTS için python3.12 gerekli; Piper kullanılacak"; ekle "Pocket TTS"
   else
     [[ -x "$POCKET_DIR/.venv/bin/python" ]] || "$PY312" -m venv "$POCKET_DIR/.venv"
     if [[ "${YAVER_SKIP_PIP:-0}" == "1" ]]; then
@@ -457,7 +460,7 @@ if [[ $WITH_POCKET -eq 1 ]]; then
       && "$POCKET_DIR/.venv/bin/python" -c "import pocket_tts, pocket_tts_turkish" >/dev/null 2>&1; then
       ok "Pocket TTS (pocket-tts-turkish + pocket-tts) kuruldu ve doğrulandı: $POCKET_DIR"
     else
-      warn "Pocket TTS (pocket-tts-turkish) kurulamadı veya doğrulanamadı; Piper kullanılacak"
+      warn "Pocket TTS (pocket-tts-turkish) kurulamadı veya doğrulanamadı; Piper kullanılacak"; ekle "Pocket TTS"
     fi
   fi
 fi
@@ -469,7 +472,7 @@ if [[ $DESKTOP -eq 1 ]]; then
   if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then
     "$VENV/bin/python" "$ROOT/tools/install_desktop_entry.py" --data-home "$YAVER_DATA_HOME" "${EXEC_ARGS[@]}" >/dev/null && ok "İzole masaüstü kaydı oluşturuldu ($YAVER_DATA_HOME)"
   else
-    "$VENV/bin/python" "$ROOT/tools/install_desktop_entry.py" "${EXEC_ARGS[@]}" >/dev/null && ok "KDE menüsü, çok boyutlu simgeler (16–512px + SVG) ve $YAVER_LOCAL_BIN/yaver kuruldu"
+    "$VENV/bin/python" "$ROOT/tools/install_desktop_entry.py" "${EXEC_ARGS[@]}" >/dev/null && ok "KDE menüsü, çok boyutlu simgeler (16–512px + SVG) ve $YAVER_LOCAL_BIN/yaver kuruldu" || { warn "Menü kaydı yazılamadı"; ekle "Menü kaydı"; }
   fi
 elif [[ $COMPONENT_MODE -eq 1 ]]; then
   info "Bileşen ekleme kipi: masaüstü kaydı değiştirilmedi"
@@ -501,7 +504,7 @@ else
     info "Muhafız arka plan servisi atlandı (--no-services); ilk açılış sihirbazından veya './kur.sh --servisler' ile açılabilir"
   fi
   if [[ $SCHEDULER_SERVICE -eq 1 ]]; then
-    PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import sys; from pathlib import Path; from yaver_linux.agent.automation import AutomationService; r=AutomationService(Path(sys.argv[1]), agent_service=None).set_systemd_timer_enabled(True); print('  ✓ Zamanlayıcı:', r.get('note_tr') or r.get('message_tr') or 'etkin')" "$ROOT/.runtime/actions" || warn "Zamanlayıcı servisi etkinleştirilemedi"
+    PYTHONPATH="$ROOT/src" "$VENV/bin/python" -c "import sys; from pathlib import Path; from yaver_linux.agent.automation import AutomationService; r=AutomationService(Path(sys.argv[1]), agent_service=None).set_systemd_timer_enabled(True); print('  ✓ Zamanlayıcı:', r.get('note_tr') or r.get('message_tr') or 'etkin')" "$ROOT/.runtime/actions" || { warn "Zamanlayıcı servisi etkinleştirilemedi"; ekle "Zamanlayıcı servisi"; }
   else
     info "Zamanlayıcı arka plan servisi atlandı (--no-services)"
   fi
@@ -524,24 +527,25 @@ fi
 end_step
 yaver_progress_set durum tamamlandi
 
-# Son söz denetimden gelir: eksik varken "tamamlandı" denmez.
-EKSIK=""
-if [[ "$PROFILE" != minimal && $COMPONENT_MODE -eq 0 ]]; then
-  if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then EKSIK="${YAVER_TEST_MISSING:-}"
-  else
-    EKSIK="$(sistem eksik || echo "sistem parçaları denetlenemedi")"
-    OZELLIK="$(PYTHONPATH="$ROOT/src" "$VENV/bin/python" -m yaver_linux.install_check "$EXTRAS" || echo "Python özellikleri denetlenemedi")"
-    EKSIK="${EKSIK}${EKSIK:+${OZELLIK:+, }}${OZELLIK}"
-  fi
+# Son söz denetimden gelir: eksik varken "tamamlandı" denmez. Minimal kurulumun zorunlu parçaları ve tek bileşen de denetlenir.
+if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then ekle "${YAVER_TEST_MISSING:-}"
+else
+  DENETLE="$EXTRAS"; TUR="$PROFILE"
+  if [[ $COMPONENT_MODE -eq 1 ]]; then DENETLE="$ADD_EXTRAS"; TUR=""
+  else ekle "$(sistem eksik "$PROFILE" || echo "sistem parçaları denetlenemedi")"; fi
+  ekle "$(PYTHONPATH="$ROOT/src" QT_QPA_PLATFORM=offscreen "$VENV/bin/python" -m yaver_linux.install_check "$DENETLE" "$ROOT" $TUR || echo "Python özellikleri denetlenemedi")"
 fi
 echo
 if [[ -n "$EKSIK" ]]; then
   echo "Kurulum bitti, ama şunlar eksik: $EKSIK"
-  echo "  Bu parçaların kullandığı özellikler çalışmaz. Tamamlamak için: \"$ROOT/kur.sh\" --normal"
+  if [[ $COMPONENT_MODE -eq 1 ]]; then TAMAMLA="\"$ROOT/kur.sh\" --bilesen $ADD_EXTRAS"
+  elif [[ "$PROFILE" == minimal ]]; then TAMAMLA="$(sistem komut minimal || true)"
+  else TAMAMLA="\"$ROOT/kur.sh\" --normal"; fi
+  echo "  Bu parçaların kullandığı özellikler çalışmaz.${TAMAMLA:+ Tamamlamak için: $TAMAMLA}"
 else
   echo "Kurulum tamamlandı!"
 fi
-[[ $COMPONENT_MODE -eq 1 ]] || echo "  Tür:       $([[ "$PROFILE" == minimal ]] && echo "Minimal — eksikler ilk açılış sihirbazından veya './kur.sh --normal' ile eklenir" || echo "Normal")"
+[[ $COMPONENT_MODE -eq 1 ]] || echo "  Tür:       $([[ "$PROFILE" == minimal ]] && echo "Minimal — ses, web ve belge okuma, görüntüden yazı okuma, Muhafız ve masaüstü kontrolü yok; './kur.sh --normal' ile eklenir" || echo "Normal")"
 echo "  Başlat:    YAVER_VENV=\"$VENV\" \"$ROOT/yaver\"   (veya KDE menüsünden 'Yaver Linux')"
 echo "  Bileşen:   \"$ROOT/kur.sh\" --bilesen ses|tarayici|ocr|web|muhafiz|belgeler"
 echo "  Güncelle:  \"$ROOT/kur.sh\" --guncelle"
