@@ -40,49 +40,53 @@ Rectangle {
             unitCategory = String(d.category || "length")
             fromUnit = String(d.fromUnit || "km")
             toUnit = String(d.toUnit || "m")
-            f1 = String(d.value !== undefined ? d.value : 1)
+            f1 = numText(d.value !== undefined ? d.value : 1)
         } else if (mode === "currency_rate") {
             fromCurrency = String(d.fromCurrency || "USD")
             toCurrency = String(d.toCurrency || "TRY")
-            f1 = String(d.amount !== undefined ? d.amount : 100)
-            f2 = String(d.rate !== undefined ? d.rate : 1)
+            f1 = numText(d.amount !== undefined ? d.amount : 100)
+            f2 = numText(d.rate !== undefined ? d.rate : 1)
         } else if (mode === "percentage") {
             percentOp = String(d.operation || "of")
-            f1 = String(d.base !== undefined ? d.base : 1000)
-            f2 = String(d.percent !== undefined ? d.percent : 18)
+            f1 = numText(d.base !== undefined ? d.base : 1000)
+            f2 = numText(d.percent !== undefined ? d.percent : 18)
         } else if (mode === "loan_emi") {
-            f1 = String(d.principal !== undefined ? d.principal : 100000)
-            f2 = String(d.annualRate !== undefined ? d.annualRate : 36)
-            f3 = String(d.months !== undefined ? d.months : 12)
+            f1 = numText(d.principal !== undefined ? d.principal : 100000)
+            f2 = numText(d.annualRate !== undefined ? d.annualRate : 36)
+            f3 = numText(d.months !== undefined ? d.months : 12)
         } else if (mode === "compound") {
-            f1 = String(d.principal !== undefined ? d.principal : 10000)
-            f2 = String(d.annualRate !== undefined ? d.annualRate : 25)
-            f3 = String(d.years !== undefined ? d.years : 3)
-            f4 = String(d.monthlyContribution !== undefined ? d.monthlyContribution : 0)
+            f1 = numText(d.principal !== undefined ? d.principal : 10000)
+            f2 = numText(d.annualRate !== undefined ? d.annualRate : 25)
+            f3 = numText(d.years !== undefined ? d.years : 3)
+            f4 = numText(d.monthlyContribution !== undefined ? d.monthlyContribution : 0)
         } else if (mode === "power_cost") {
-            f1 = String(d.watts !== undefined ? d.watts : 500)
-            f2 = String(d.hoursPerDay !== undefined ? d.hoursPerDay : 4)
-            f3 = String(d.days !== undefined ? d.days : 30)
-            f4 = String(d.kwhPrice !== undefined ? d.kwhPrice : 3.5)
+            f1 = numText(d.watts !== undefined ? d.watts : 500)
+            f2 = numText(d.hoursPerDay !== undefined ? d.hoursPerDay : 4)
+            f3 = numText(d.days !== undefined ? d.days : 30)
+            f4 = numText(d.kwhPrice !== undefined ? d.kwhPrice : 3.5)
         } else if (mode === "download_time") {
             sizeUnit = String(d.sizeUnit || "GB")
-            f1 = String(d.sizeValue !== undefined ? d.sizeValue : 50)
-            f2 = String(d.speedMbps !== undefined ? d.speedMbps : 100)
+            f1 = numText(d.sizeValue !== undefined ? d.sizeValue : 50)
+            f2 = numText(d.speedMbps !== undefined ? d.speedMbps : 100)
         } else if (mode === "bmi") {
-            f1 = String(d.weightKg !== undefined ? d.weightKg : 75)
-            f2 = String(d.heightCm !== undefined ? d.heightCm : 175)
+            f1 = numText(d.weightKg !== undefined ? d.weightKg : 75)
+            f2 = numText(d.heightCm !== undefined ? d.heightCm : 175)
         } else if (mode === "tip_split") {
-            f1 = String(d.bill !== undefined ? d.bill : 1200)
-            f2 = String(d.tipPercent !== undefined ? d.tipPercent : 10)
-            f3 = String(d.people !== undefined ? d.people : 2)
+            f1 = numText(d.bill !== undefined ? d.bill : 1200)
+            f2 = numText(d.tipPercent !== undefined ? d.tipPercent : 10)
+            f3 = numText(d.people !== undefined ? d.people : 2)
         }
     }
 
     Component.onCompleted: resetDefaults()
     onCalcDataChanged: resetDefaults()
 
+    function numText(n) { return String(n).replace(".", ",") }
+
     function parseNum(raw, fallback) {
-        var s = String(raw || "").trim().replace(/\s+/g, "").replace(",", ".")
+        var s = String(raw || "").replace(/\s+/g, "")
+        // "1.500,50" and "100.000" are written the Turkish way; "3.5" stays a decimal
+        if (s.indexOf(",") >= 0 || /^-?[1-9]\d{0,2}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, "").replace(",", ".")
         var n = Number(s)
         return isFinite(n) ? n : fallback
     }

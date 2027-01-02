@@ -415,6 +415,14 @@ _CALC_DEFAULT_TITLES: dict[str, str] = {
     "tip_split": "Hesap Bölüşüm ve Bahşiş",
 }
 
+# What the calculator asks for. A value nobody gave is only an example, and the card has to say so.
+_CALC_LABELS: dict[str, str] = {
+    "value": "değer", "amount": "tutar", "rate": "kur", "base": "ana sayı", "percent": "yüzde", "principal": "tutar",
+    "annualRate": "yıllık oran", "months": "vade", "years": "süre", "watts": "güç", "hoursPerDay": "günlük kullanım", "days": "gün",
+    "kwhPrice": "kWh fiyatı", "sizeValue": "boyut", "speedMbps": "hız", "weightKg": "kilo", "heightCm": "boy", "bill": "hesap",
+    "tipPercent": "bahşiş oranı", "people": "kişi sayısı",
+}
+
 _ALLOWED_UNIT_CATEGORIES = frozenset({"length", "weight", "temperature", "data", "speed"})
 _ALLOWED_UNITS_BY_CAT: dict[str, frozenset[str]] = {
     "length": frozenset({"mm", "cm", "m", "km", "in", "ft", "mi"}),
@@ -615,10 +623,10 @@ def _safe_float(value: Any) -> float | None:
 
 
 def _format_num(value: float, unit: str = "") -> str:
-    if abs(value) >= 1_000_000:
-        txt = f"{value:,.1f}".replace(",", ".")
-    elif float(value).is_integer():
+    if float(value).is_integer():
         txt = f"{int(value):,}".replace(",", ".")
+    elif abs(value) >= 1_000_000:
+        txt = f"{value:,.1f}".translate(str.maketrans(",.", ".,"))
     elif abs(value) >= 100:
         txt = f"{value:.1f}".replace(".", ",")
     else:
@@ -1266,7 +1274,8 @@ def validate_calc_payload(raw_json: str) -> dict[str, Any] | None:
             op = "of"
         defaults = {
             "base": _clamped_float(raw_def.get("base"), 1000.0, -1e12, 1e12),
-            "percent": _clamped_float(raw_def.get("percent"), 18.0, -10000.0, 10000.0),
+            # For "change" this field is the final value, not a percentage.
+            "percent": _clamped_float(raw_def.get("percent"), 18.0, *((-1e12, 1e12) if op == "change" else (-10000.0, 10000.0))),
             "operation": op,
         }
     elif mode == "loan_emi":
@@ -1319,6 +1328,11 @@ def validate_calc_payload(raw_json: str) -> dict[str, Any] | None:
             "people": int(round(_clamped_float(raw_def.get("people"), 2.0, 1.0, 100.0))),
             "currency": currency,
         }
+
+    assumed = [_CALC_LABELS[k] for k in defaults if k in _CALC_LABELS and _safe_float(raw_def.get(k)) is None
+               and not (k == "annualRate" and _safe_float(raw_def.get("monthlyRate")) is not None)]
+    if assumed:
+        note = " ".join(filter(None, (note, f"Örnek değer: {', '.join(assumed)}. Kendi değerini yaz.")))
 
     return {
         "type": "calc",
@@ -1394,8 +1408,10 @@ def validate_map_payload(raw_json: str) -> dict[str, Any] | None:
             )
         elif has_coords:
             map_url = f"https://www.openstreetmap.org/?mlat={lat:.6f}&mlon={lon:.6f}#map={zoom}/{lat:.6f}/{lon:.6f}"
+        elif origin and destination:
+            map_url = f"https://www.openstreetmap.org/directions?from={quote_plus(origin)}&to={quote_plus(destination)}"
         else:
-            q = f"{origin} {destination}".strip() if (origin or destination) else location
+            q = origin or destination or location
             map_url = f"https://www.openstreetmap.org/search?query={quote_plus(q)}"
 
     is_route = bool(origin and destination) or bool(has_coords and has_dest_coords)
@@ -1811,6 +1827,128 @@ def parse_rich_blocks(
 # ---------------------------------------------------------------------------
 # 3. Verified Generated File & PDF / Document Preview Cards
 # ---------------------------------------------------------------------------
+
+_NEWS_SECTION_RE = re.compile(r"(?m)^### \d{1,2}\. ")
+_DATE_LINE_RE = re.compile(r"(?i)^\W*(?:yayın|tarih|\d{1,2}\s+\w+\s+20\d\d|\d{4}-\d\d-\d\d)")
+_MD_LINK_RE = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
+_LIST_START_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)]|#{1,4})\s+")
+MAX_VIDEO_CARDS = 3  # a longer list is quicker to read as a list
+
+
+def _fence(kind: str, data: dict[str, Any]) -> str:
+    return f"```yaver-{kind}\n{json.dumps(data, ensure_ascii=False)}\n```"
+
+
+def _without_links(text: str) -> str:
+    """One plain line: a link keeps its words, a bare address and a source number go."""
+    text = re.sub(r"\[Kaynak\s+\d+\]|https?://[^\s<>)]+", "", _MD_LINK_RE.sub(r"\1", text))
+    return re.sub(r"(?i)\s*\bkaynak(?:lar)?\s*:\s*$", "", " ".join(re.sub(r"[*`]", "", text).split()))
+
+
+def _news_shown(text: str, sources: Any) -> str:
+    """The "### 1. Başlık" sections as one card; the address and the date of each come from the verified source."""
+    from .network.news_outcome import match_news_section_sources
+    from .time_format import format_source_datetime
+
+    lead, *sections = _NEWS_SECTION_RE.split(text)
+    if not 2 <= len(sections) <= 12:
+        return ""
+    items, rest = [], ""
+    for number, section in enumerate(sections, 1):
+        title, _, body = section.strip().partition("\n")
+        found = match_news_section_sources(section, sources)
+        if len(found) != 1 or re.search(r"(?m)^\s*(?:[-*•|]|#)", body):
+            return ""
+        parts = [p for p in re.split(r"\n\s*\n", body.strip()) if p.strip()]
+        if number == len(sections):  # what follows the last item belongs to the whole answer
+            end = next((i for i, p in enumerate(parts) if i and not _DATE_LINE_RE.match(p)), len(parts))
+            parts, rest = parts[:end], "\n\n".join(parts[end:])
+        # The card shows the verified date; a line that only says it again is left out.
+        parts = [p for p in parts if not (found[0].get("published") and len(p) < 60 and _DATE_LINE_RE.match(p))]
+        title, summary = _without_links(title), _without_links(" ".join(parts))
+        if len(title) > 180 or len(summary) > 360:
+            return ""  # the card would cut it
+        items.append({"title": title, "summary": summary, "url": found[0]["url"],
+                      "published": format_source_datetime(str(found[0].get("published") or "")),
+                      "thumbnailUrl": str(found[0].get("thumbnail_url") or "")})
+    return "\n\n".join(filter(None, (lead.strip(), _fence("news", {"title": "Haberler", "items": items}), rest)))
+
+
+def _videos_shown(text: str, videos: Any) -> str:
+    """Each listed video the search really returned becomes a card; channel, duration and picture are the tool's."""
+    from .agent.video_research import parse_video_url
+
+    known = {str(v.get("url") or ""): v for v in videos if isinstance(v, dict)}
+    lines, out, count, i = text.splitlines(), [], 0, 0
+    while i < len(lines):
+        links = _MD_LINK_RE.findall(lines[i])
+        parsed = parse_video_url(links[0][1]) if len(links) == 1 and not re.search(r"[?&#]t=", links[0][1]) else None
+        video = known.get(parsed["canonical_url"]) if parsed else None
+        if video is None or not (_LIST_START_RE.match(lines[i]) or _MD_LINK_RE.match(lines[i].lstrip("* "))):
+            out.append(lines[i])
+            i += 1
+            continue
+        end = i + 1
+        while end < len(lines) and lines[end].strip() and not _LIST_START_RE.match(lines[end]) and not _MD_LINK_RE.search(lines[end]):
+            end += 1
+        said = " ".join([_MD_LINK_RE.sub("", _LIST_START_RE.sub("", lines[i])), *lines[i + 1:end]])
+        for part in (video.get("channel"), video.get("duration")):
+            said = said.replace(str(part), "", 1) if part else said
+        said = re.sub(r"^(?:[\s·—–:,()-]|kanal\b|süre\b)+", "", _without_links(said), flags=re.I)
+        count += 1
+        if len(said) > 300 or count > MAX_VIDEO_CARDS:
+            return ""
+        out += ["", _fence("video", {"title": video.get("title") or links[0][0], "url": video["url"], "channel": video.get("channel") or "",
+                                     "duration": video.get("duration") or "", "thumbnailUrl": video.get("thumbnail_url") or "",
+                                     "summary": said}), ""]
+        i = end
+    return "\n".join(out).strip() if count else ""
+
+
+def shown_answer(text: str, *, news: Any = (), records: Any = ()) -> str:
+    """The same answer with news sections or video links as cards, made from real tool results; "" when it stays text.
+
+    Only what is shown changes: copying, saving and history keep the written answer."""
+    if "```" in text:
+        return ""
+    videos = [v for r in records if getattr(r, "capability", "") == "web.search_videos" and getattr(r, "ok", False)
+              and isinstance(getattr(r, "data", None), dict) for v in r.data.get("videos") or ()]
+    return (news and _news_shown(text, news)) or (videos and _videos_shown(text, videos)) or ""
+
+
+def blocks_as_text(text: str) -> str:
+    """Cards as Markdown, for copying: nobody wants the JSON of a card on the clipboard."""
+    def row(label: str, value: str) -> str:
+        return f"- {label}: {value}" if label and value else f"- {label or value}" if label or value else ""
+
+    def written(match: re.Match) -> str:
+        found = [b for b in parse_rich_blocks(match.group()) if b.get("type") in ("compare", "news", "video", "calc", "map", "details", "system")]
+        out: list[str] = []
+        for b in found:
+            kind = b["type"]
+            out += [f"### {b['title']}", b.get("subtitle") or "", b.get("summary") or ""]
+            if kind == "compare":
+                for p in b["products"]:
+                    out += ["", f"**{' · '.join(filter(None, (p['name'], p['price'], p['rating'] and '★ ' + p['rating'], p['badge'])))}**"]
+                    out += [row(s["label"], s["value"]) for s in p["specs"]] + [f"- + {t}" for t in p["pros"]] + [f"- − {t}" for t in p["cons"]]
+                out += [""] + [row(r["label"], " / ".join(r["values"])) for r in b["featureRows"]] + [b["verdict"]]
+            elif kind == "news":
+                for n in b["items"]:
+                    out += ["", f"**{n['title']}**", n["summary"], " · ".join(filter(None, (n["published"], n["url"])))]
+            elif kind == "video":
+                out += [" · ".join(filter(None, (b["channel"], b["duration"]))), b["sourceUrl"]]
+            elif kind == "calc":
+                out += [row(_CALC_LABELS[k].capitalize(), _format_num(v)) for k, v in b["defaults"].items() if k in _CALC_LABELS] + [b["note"]]
+            elif kind == "map":
+                out += [b["location"], " · ".join(filter(None, (b["distance"], b["duration"]))), b["note"], b["mapUrl"]]
+            else:
+                out += [row(i["label"], i["value"]) for i in b["items"]]
+                if b.get("codeText"):
+                    out += [f"```{b['codeLanguage']}", b["codeText"], "```"]
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(l for i, l in enumerate(out) if l or i)).strip() if found else match.group()
+
+    return re.sub(r"```(?:yaver-)?(?:compare|news|video|calc|map|details|system)[ \t]*\n.*?```", written, text, flags=re.S)
+
 
 _SENSITIVE_PREVIEW_PARTS = frozenset({
     ".ssh", ".gnupg", ".aws", ".kube", ".codex", ".gemini", ".pki", "keyrings", "kwalletd",

@@ -5530,12 +5530,13 @@ class Controller(QObject):
         """Readable UTF-8 plain text / Markdown export preserving order & Turkish chars, excluding hidden/irrelevant sources."""
         from .diagnostics import sanitize_export
         from .presentation import message_display_blocks, message_sources
+        from .rich_content import blocks_as_text
         blocks = []
         for message in messages:
             author = 'Sen' if message.get('role') == 'user' else 'Yaver'
             when = self.formatDateTime(message.get('time') or '')
             header = ' · '.join(filter(None, (author, when)))
-            raw_text = sanitize_export(message.get('text') or '', private=False)
+            raw_text = sanitize_export(blocks_as_text(message.get('text') or ''), private=False)
             show_src = bool(message.get('showSources')) if 'showSources' in message else bool(message.get('sources'))
             explicit_links = bool(message.get('explicitLinks')) or show_src
             rendered_parts: list[str] = []
@@ -5566,6 +5567,7 @@ class Controller(QObject):
         import html as _html
         from .diagnostics import sanitize_export
         from .presentation import message_display_blocks, message_html, message_sources
+        from .rich_content import blocks_as_text
 
         parts = [
             "<!doctype html><html lang='tr'><head><meta charset='utf-8'></head>"
@@ -5579,7 +5581,7 @@ class Controller(QObject):
             author_color = '#0369A1' if is_user else '#0F766E'
             parts.append("<div style='margin-bottom:18px;padding-bottom:12px;border-bottom:1px solid #E5E7EB;'>")
             parts.append(f"<p style='margin:0 0 8px 0;color:{author_color};font-weight:700;'>{_html.escape(header)}</p>")
-            body_raw = sanitize_export(message.get('text') or '', private=False)
+            body_raw = sanitize_export(blocks_as_text(message.get('text') or ''), private=False)
             show_src = bool(message.get('showSources')) if 'showSources' in message else bool(message.get('sources'))
             explicit_links = bool(message.get('explicitLinks')) or show_src
             sources = message_sources(message) if show_src else []
@@ -12752,6 +12754,13 @@ class Controller(QObject):
                     self._record('görev', f'Görev kontrol noktası yazılamadı: {type(exc).__name__}')
                 if status == 'failed' and provider_turn:
                     self._notify_chat_task_result(status, 0)
+            if status in ('completed', 'partial'):
+                from .rich_content import shown_answer
+                shown = shown_answer(
+                    msg['text'], news=(msg.get('sources') or ()) if msg.get('researchVerified') else (),
+                    records=self._runtime.turn_records if self._native_turn_id and self._native_turn_id == self._turn_id else ())
+                if shown:
+                    msg['shownText'] = shown  # only for the screen; `text` stays as it was written
             self._pending_app_focus = None
             self._last_turn_status = status
             voice_turn = msg.get('source') == 'voice'

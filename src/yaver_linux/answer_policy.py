@@ -3,15 +3,17 @@ from datetime import timedelta
 from .time_format import MONTHS_TR, turkey_now
 import re
 
-VOICE_INSTRUCTIONS=('Sesli yanıtta varsayılan olarak 1–3 kısa, doğal Türkçe cümle kullan. '
-                    'Kullanıcının açık yanıt uzunluğu tercihini ve ayrıntı isteğini uygula. '
-                    'Önce 1–2 doğal konuşma cümlesiyle doğrudan sonucu söyle; madde listesi, dosya yolu, '
-                    'araç/komut adı veya tablo gerekiyorsa ekrana bırak, metnin devamında ver. '
+VOICE_INSTRUCTIONS=('Sesli yanıtta önce sonucu 1–3 kısa, doğal Türkçe cümleyle söyle; kullanıcı ayrıntı isterse genişlet. '
+                    'Madde listesi, dosya yolu, araç/komut adı veya tablo gerekiyorsa ekrana bırak, metnin devamında ver. '
                     'URL, uzun zaman damgası ve teknik kaynak ayrıntılarını seslendirme; arayüzde kalsın. '
                     'Fiyatta önce doğrulanmış fiyatı, para birimini ve kaynağı söyle. '
                     'Tarih sorusuna yalnız tarih ve günle cevap ver. Canlı veri yoksa uydurma. '
                     'Ses transkripti anlamlı bir soruya bağlanmıyorsa kısa bir netleştirme sorusu sor; '
                     'tahminle konum, haber veya fiyat üretme. Tanımadığın özel adı sırf bu yüzden anlamsız sayma.')
+
+# The one length rule: the permanent prompt carries it, and the line of each turn may only name another length.
+LENGTH_RULE=('Sonucu ilk cümlede söyle ve en çok 5 kısa satırda bitir; ayrıntıyı kullanıcı isteyince ver. '
+             'İstenen metin, kod, liste veya rapor bu sınıra girmez, tam verilir.')
 
 
 _LASTING_RE=re.compile(r"(?i)\b(?:bundan\s+(?:sonra|böyle)|artık|hep|her\s+zaman|daima|sürekli|genelde|genel\s+olarak)\b")
@@ -54,11 +56,12 @@ CHECKUP_RULE=('Bilgisayar incelemesi: gövde en çok 120 kelime, şu sırayla ve
 
 def response_instructions(voice,values,query,review=False):
     detail=wants_detail(query)
+    blocks=''.join(' '+rule for asked,rule in _BLOCK_RULES if asked.search(str(query or '')))
     if not voice and not detail and asks_computer_checkup(query):
         return CHECKUP_RULE+' '+CONVERSATION_RULE
     if review and not voice and not detail and values.get('textResponseLength','balanced')!='detailed':
         return REVIEW_RULE+' '+CONVERSATION_RULE
-    return _length_rule(voice,values,detail)+' '+CONVERSATION_RULE
+    return _length_rule(voice,values,detail)+blocks+' '+CONVERSATION_RULE
 
 
 # "Yaver ile incele" turları: kullanıcı sonucu, riski ve yapacağını görmeli; teknik döküm açılır ayrıntıda kalır.
@@ -78,16 +81,52 @@ CONVERSATION_RULE=('Konuşur gibi yaz: sonucu ve kullanıcıya etkisini söyle; 
                    'zaten biliniyorsa araç çalıştırma. Kaynakta okumadığın özellik veya güvenlik düzeltmesini yazma.')
 
 
+def _card(kind,**data):
+    import json
+    return f"\n```yaver-{kind}\n{json.dumps(data,ensure_ascii=False)}\n```\n"
+
+
+_CALC_RULE=('Hesap: tek cümle açıklama yaz, sonucu şu kart hesaplar; sayıları kullanıcınınkiyle değiştir. '
+            'Kullanıcının vermediği, kaynakta da okumadığın sayıyı uydurma; eksikse kart yerine onu sor.')
+
+# The model is told a card's format only when the question asks for that kind of answer; every example is a block that
+# rich_content.py shows as it is. News and video cards are made from the tool results (shown_answer), and a percentage,
+# a unit, a currency or a tip needs one sentence, not a calculator.
+_BLOCK_RULES=(
+    (re.compile(r"(?i)^(?!.*\b(?:(?:dosya|klasör|metin|metn|belge|commit|ekran\s+görüntü)\w*|kod(?:u\w*|lar\w*)?\b)).*(?:karşılaştır|kıyasla|aras[ıi]ndaki\s+fark|"
+                r"\bhangisi(?:ni)?\s+(?:daha|al|seç|öner|tercih|kullan)|\bm[ıiuü]\b.{1,60}\bm[ıiuü]\b.{0,20}(?:daha|al[ae]y?[ıi]m|almal|seç|öner|tercih|kullanay|kullanmal))",re.S),
+     'Karşılaştırma: tek cümleyle hangisini neden önerdiğini söyle, kalanı şu karta koy ve metinde yineleme:'
+     +_card('compare',title='A ve B',winner='A',verdict='Kime hangisi uygun, tek cümle',products=[
+         {'name':'A','price':'...','specs':[{'label':'Özellik','value':'...'}],'pros':['...'],'cons':['...']},
+         {'name':'B','price':'...','specs':[{'label':'Özellik','value':'...'}],'pros':['...'],'cons':['...']}])
+     +'En çok 4 seçenek, seçenek başına en çok 5 özellik. Bilmediğin alanı ve açık kazanan yoksa `winner` alanını yazma.'),
+    (re.compile(r"(?i)\bkredi\w*\b.{0,60}\b(?:taksit|faiz|vade|öde|hesapla)|\btaksit\w*\s+(?:hesapla|ne\s+kadar|kaç)",re.S),
+     _CALC_RULE+_card('calc',mode='loan_emi',principal=100000,monthlyRate=3.5,months=12,currency='₺',note='Vergi ve masraflar dahil değildir.')),
+    (re.compile(r"(?i)\bbileşik\s+(?:faiz|getiri)|\b(?:birikim|mevduat)\w*\b.{0,60}\b(?:faiz|getiri|yıl|hesapla)",re.S),
+     _CALC_RULE+_card('calc',mode='compound',principal=10000,annualRate=30,years=3,monthlyContribution=0,currency='₺')),
+    (re.compile(r"(?i)\b(?:watt?|kwh|elektrik)\w*\b.{0,60}\b(?:fatura|maliyet|tutar|kaç\s+(?:lira|tl)|ne\s+kadar\s+(?:yakar|öde|tutar))",re.S),
+     _CALC_RULE+_card('calc',mode='power_cost',watts=300,hoursPerDay=5,days=30,kwhPrice=3.5,currency='₺')),
+    (re.compile(r"(?i)\b(?:mb|gb|tb)\b.{0,60}\b(?:iner|inmesi|indir\w*)\b",re.S),
+     _CALC_RULE+_card('calc',mode='download_time',sizeValue=50,sizeUnit='GB',speedMbps=100)),
+    (re.compile(r"(?i)\byol\s+tarifi|\bharitada\b|\b\w*(?:dan|den|tan|ten)\s.{1,40}\snasıl\s+gid(?:er|il|ebil|ec)|\baras[ıi]\s+kaç\s+(?:km|kilometre|saat)",re.S),
+     'Yer ve yol: tek cümle yanıt, sonra haritayı açan şu kart (tek yer için yalnız `location`):'
+     +_card('map',origin='Başlangıç, il',destination='Varış, il')
+     +'`distance` ve `duration` alanını yalnız bir kaynakta okuduysan ekle.'),
+    (re.compile(r"(?i)\bhaberler|\bhaber\s+özet|\bgündem|\bson\s+dakika|\bneler\s+oldu"),
+     'Haber: her biri "### 1. Başlık", altında en çok 2 kısa cümle ve yayın tarihi; giriş ve kapanış yazma.'),
+)
+
+
 def _length_rule(voice,values,detail):
     if voice:
         expanded=detail or values.get('voiceResponseLength','short')=='detailed'
-        return VOICE_INSTRUCTIONS+(' Kullanıcı ayrıntılı sesli yanıt seçti; gerektiğinde açıklamayı genişlet.' if expanded else
-                                   ' Sesli tercih kısa: 1–3 cümle, doğrudan cevap; gereksiz giriş kullanma.')
+        return VOICE_INSTRUCTIONS+(' Kullanıcı ayrıntılı sesli yanıt seçti; açıklamayı genişlet.' if expanded else
+                                   ' Sesli tercih kısa; giriş cümlesi kurma.')
     length='detailed' if detail else values.get('textResponseLength','balanced')
-    no_redundant_summary=' Kısa cevaplarda, sohbetlerde ve madde listelerinde gereksiz "Özet" bölümü ekleme; yalnızca uzun ve karmaşık yanıtlarda gerçekten faydalıysa veya kullanıcı özet istediyse ekle.'
-    return {'short':'Yazılı tercih kısa: doğrudan 1–3 cümleyle cevapla.'+no_redundant_summary,
-            'balanced':'Yazılı tercih dengeli: doğrudan cevap ver, gereken açıklama ve kaynakları ekle.'+no_redundant_summary,
-            'detailed':'Yazılı tercih ayrıntılı: gerekli teknik açıklama, adımlar ve kaynakları anlaşılır biçimde ver.'+no_redundant_summary}.get(length,'Yazılı yanıtta soruya doğrudan cevap ver.'+no_redundant_summary)
+    tail=' İstenmedikçe "Özet" bölümü ve kaynak listesi ekleme.'
+    return {'short':'Yazılı tercih kısa: doğrudan 1–3 cümle; istenen metin, kod veya liste tam verilir.',
+            'detailed':'Yazılı tercih ayrıntılı: sonucu yine ilk cümlede söyle, sonra gereken açıklama ve adımları ver.'
+            }.get(length,'Yazılı tercih dengeli: '+LENGTH_RULE)+tail
 
 
 def math_answer(text):
@@ -144,7 +183,11 @@ def time_answer(kind,now=None):
         return f'Saat {now:%H:%M} (TSİ).'
     return f'{now.day} {MONTHS_TR[now.month-1]} {now.year} {days[now.weekday()]}.'
 
-def wants_detail(text):return bool(re.search(r'ayrıntı|ayrinti|detay|uzun (?:anlat|açıkla)|adım adım',text.casefold()))
+_NO_DETAIL_RE=re.compile(r'(?:ayrıntı|ayrinti|detay)(?:s[ıi]z|(?:y?[ae]|l[ıi]|lar\w*)?\s+(?:istemi|girme|verme|gerek\s+yok|anlatma|olmasın|olmadan))')
+
+def wants_detail(text):
+    value=text.casefold()
+    return not _NO_DETAIL_RE.search(value) and bool(re.search(r'ayrıntı|ayrinti|detay|uzun (?:anlat|açıkla)|kapsamlı|adım adım',value))
 
 def image_terms(query):
     stop={'ara','göster','goster','bana','bir','ve','yaver','jarvis','için','ile','lütfen','nin','nın','nun','nün'}

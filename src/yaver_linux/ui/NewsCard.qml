@@ -180,13 +180,13 @@ Rectangle {
                                     elide: Text.ElideRight
                                 }
                                 Text {
-                                    visible: String(article.modelData.published || "").length > 0
-                                    text: "· " + String(article.modelData.published || "")
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: article.modelData.published ? "· " + String(article.modelData.published) : ""
                                     textFormat: Text.PlainText
                                     color: theme.subtle
                                     font.pixelSize: 12
                                 }
-                                Item { Layout.fillWidth: true }
                             }
 
                             Text {
@@ -197,8 +197,6 @@ Rectangle {
                                 font.pixelSize: 13
                                 font.weight: Font.DemiBold
                                 wrapMode: Text.WordWrap
-                                maximumLineCount: 3
-                                elide: Text.ElideRight
                             }
 
                             Text {
@@ -209,8 +207,6 @@ Rectangle {
                                 color: theme.textSecondary
                                 font.pixelSize: 12
                                 wrapMode: Text.WordWrap
-                                maximumLineCount: 3
-                                elide: Text.ElideRight
                             }
 
                             RowLayout {
@@ -218,7 +214,7 @@ Rectangle {
                                 spacing: 6
                                 Text {
                                     Layout.fillWidth: true
-                                    text: String(article.modelData.domain || "")
+                                    text: article.modelData.domain !== article.modelData.source ? String(article.modelData.domain || "") : ""
                                     textFormat: Text.PlainText
                                     color: theme.subtle
                                     font.pixelSize: 12

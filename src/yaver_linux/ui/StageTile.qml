@@ -15,7 +15,7 @@ Rectangle {
     readonly property string number: String((info && info.number) || "")
 
     // As in the chat: pictures and HTML of the answer are taken out, so a tile never asks a server for anything.
-    function safe(part) { return part.length > 0 ? backend.messageHtml(part, false, [], true) : "" }
+    function safe(part) { return part.length > 0 ? backend.messageHtml(part, false, [], true).replace(/margin-bottom:9px/g, "margin-bottom:0") : "" }
 
     objectName: "stageTile"
     implicitHeight: column.implicitHeight + 28
