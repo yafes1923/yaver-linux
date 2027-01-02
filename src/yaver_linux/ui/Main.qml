@@ -738,9 +738,9 @@ ApplicationWindow {
                     window._pendingSettingsCategory = 5
             } else if (pageKey === "settings" && detailId === "app-update") {
                 if (settingsPageLoader.item) {
-                    settingsPageLoader.item.currentCategory = 7
+                    settingsPageLoader.item.currentCategory = SettingsCategories.indexOf("about")
                 } else {
-                    window._pendingSettingsCategory = 7
+                    window._pendingSettingsCategory = SettingsCategories.indexOf("about")
                 }
                 if (backend.appUpdates && backend.appUpdates.updateAvailable) {
                     appUpdateDialog.open()

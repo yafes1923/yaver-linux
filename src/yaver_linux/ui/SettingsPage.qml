@@ -11,7 +11,7 @@ Rectangle {
 
     readonly property var lrn: (typeof learning !== "undefined" && learning) ? learning : null
     // Read only for its own category: it measures what the computer is doing right now.
-    readonly property var learningPrefs: (category.currentIndex === 8 && lrn && typeof lrn.learningResourcePrefs !== "undefined" && lrn.learningResourcePrefs) ? lrn.learningResourcePrefs : ({})
+    readonly property var learningPrefs: (category.currentIndex === 7 && lrn && typeof lrn.learningResourcePrefs !== "undefined" && lrn.learningResourcePrefs) ? lrn.learningResourcePrefs : ({})
     readonly property bool sideNavigation: width >= 820
     readonly property var activeMeta: category.categories[Math.max(0, Math.min(category.currentIndex, category.categories.length - 1))]
 
@@ -148,7 +148,7 @@ Rectangle {
                 settings.resetScroll()
                 if (currentIndex === 6 && backend.componentUpdates)
                     backend.componentUpdates.populate()
-                if (currentIndex === 8 && settings.lrn)
+                if (currentIndex === 7 && settings.lrn)
                     settings.lrn.refresh()
             }
 
@@ -525,17 +525,17 @@ Rectangle {
                         sourceComponent: ComponentUpdates { service: backend.componentUpdates }
                     }
 
-                    // 7. Hakkında
+                    // 8. Hakkında (en sonda)
                     SettingsSection {
-                        shown: category.currentIndex === 7
+                        shown: category.currentIndex === 8
                         sourceComponent: AboutSettings { }
                     }
 
-                    // 8. Öğrenme ve Performans (bağımsız, tembel yüklenen sekme)
+                    // 7. Öğrenme ve Performans (bağımsız, tembel yüklenen sekme)
                     Loader {
                         id: learningPerformanceLoader
                         objectName: "learningPerformanceSettingsLoader"
-                        active: category.currentIndex === 8
+                        active: category.currentIndex === 7
                         visible: active
                         Layout.fillWidth: true
                         sourceComponent: LearningPerformanceSettings { }

@@ -1,6 +1,6 @@
 """Offscreen QML verification for Checkpoint 3:
 - Section 5: LearningCenterPage.qml (3 main tabs + Advanced Details + single toggle + 6 skill groups)
-- Section 7: SettingsPage.qml (independent Learning & Performance tab at index 8 + openCategoryByKey + 14 controls)
+- Section 7: SettingsPage.qml (independent Learning & Performance tab at index 7 + openCategoryByKey + 14 controls)
 """
 from __future__ import annotations
 
@@ -609,8 +609,8 @@ with tempfile.TemporaryDirectory(prefix="yaver-cp3-ui-") as tmp:
         assert cat_box.property("count") == 9, f"Expected 9 categories, got {cat_box.property('count')}"
         assert find_one(sp, "settingsCategory2").property("text") == "Sesli Asistan"
         assert find_one(sp, "settingsCategory6").property("text") == "Bileşen Güncellemeleri"
-        assert find_one(sp, "settingsCategory7").property("text") == "Hakkında"
-        assert find_one(sp, "settingsCategory8").property("text") == "Öğrenme ve Performans"
+        assert find_one(sp, "settingsCategory8").property("text") == "Hakkında"
+        assert find_one(sp, "settingsCategory7").property("text") == "Öğrenme ve Performans"
 
         # Lazy loader must be inactive before selecting index 8
         lp_loader = find_one(sp, "learningPerformanceSettingsLoader")
@@ -620,7 +620,7 @@ with tempfile.TemporaryDirectory(prefix="yaver-cp3-ui-") as tmp:
         assert sp.openCategoryByKey("voice") is True
         assert sp.property("currentCategory") == 2
         assert sp.openCategoryByKey("learning_performance") is True
-        assert sp.property("currentCategory") == 8
+        assert sp.property("currentCategory") == 7
         QTest.qWait(80)
         assert lp_loader.property("active") is True
         assert warnings2 == [], f"SettingsPage QML warnings after opening index 8: {warnings2}"

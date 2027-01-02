@@ -214,7 +214,7 @@ Item {
         var win = root.Window.window
         if (win && typeof win.openPage === "function") {
             if (typeof win._pendingSettingsCategory !== "undefined")
-                win._pendingSettingsCategory = 8
+                win._pendingSettingsCategory = SettingsCategories.indexOf("learning_performance")
             win.openPage("settings")
         }
     }

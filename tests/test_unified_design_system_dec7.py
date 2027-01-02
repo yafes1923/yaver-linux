@@ -193,15 +193,15 @@ def visual_child(item, name):
 for query in ("ÖĞRENME", "ogrenme cpu"):
     search.setProperty("text", query)
     app.processEvents()
-    assert visual_child(settings, "settingsCategory8").property("visible")
+    assert visual_child(settings, "settingsCategory7").property("visible")
     assert not visual_child(settings, "settingsCategory0").property("visible")
     search.accepted.emit()
     app.processEvents()
-    assert settings.property("currentCategory") == 8
+    assert settings.property("currentCategory") == 7
     assert search.property("text") == ""
 search.setProperty("text", "eslesmeyen-terim")
 app.processEvents()
-assert not visual_child(settings, "settingsCategory8").property("visible")
+assert not visual_child(settings, "settingsCategory7").property("visible")
 search.setProperty("text", "")
 
 # New menu order keeps the historic route positions, including notification activation.
