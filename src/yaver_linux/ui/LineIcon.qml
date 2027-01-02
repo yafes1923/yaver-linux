@@ -60,6 +60,7 @@ Canvas {
         case "file_shield": c.beginPath();c.moveTo(12,2.5);c.lineTo(20,6);c.lineTo(18.5,15.5);c.lineTo(12,21.5);c.lineTo(5.5,15.5);c.lineTo(4,6);c.closePath();c.stroke();line(8.5,12,11,14.5);line(11,14.5,16,9.5);break
         case "bug_shield": c.beginPath();c.moveTo(12,2.5);c.lineTo(20,6);c.lineTo(18.5,15.5);c.lineTo(12,21.5);c.lineTo(5.5,15.5);c.lineTo(4,6);c.closePath();c.stroke();line(12,8,12,13);circle(12,16,.7);break
         case "wrench": c.beginPath();c.arc(16.5,7.5,4.2,Math.PI*0.7,Math.PI*2.1);c.stroke();line(13.5,10.5,5,19);circle(5.5,18.5,1.8);break
+        case "download": line(12,4,12,15);line(7.6,10.8,12,15.2);line(16.4,10.8,12,15.2);line(5,19.5,19,19.5);break
         case "refresh": c.beginPath();c.arc(12,12,7.5,Math.PI*0.18,Math.PI*1.05);c.stroke();c.beginPath();c.arc(12,12,7.5,Math.PI*1.18,Math.PI*2.05);c.stroke();line(18.4,7.6,19.6,11.4);line(15.8,10.8,19.6,11.4);line(5.6,16.4,4.4,12.6);line(8.2,13.2,4.4,12.6);break
         case "play": c.beginPath();c.moveTo(7,5);c.lineTo(19,12);c.lineTo(7,19);c.closePath();c.stroke();break
         case "edit": c.beginPath();c.moveTo(4,20);c.lineTo(8,19);c.lineTo(19,8);c.lineTo(16,5);c.lineTo(5,16);c.closePath();c.stroke();line(13.5,7.5,16.5,10.5);break

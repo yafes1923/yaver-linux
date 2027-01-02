@@ -9,12 +9,18 @@ from PySide6.QtCore import Property, QCoreApplication, QObject, QTimer, Qt, Sign
 
 from .app_updates import (
     format_notes_tr,
+    note_points,
+    is_newer_stable,
+    size_text,
     AppReleaseInfo,
     AppUpdateManager,
     AppUpdateResult,
     DEFAULT_UPDATE_CHECK_INTERVAL_SECONDS,
     spawn_application_restart,
 )
+
+
+MANDATORY_RETRY_MS = 60_000
 
 
 class AppUpdateBridge(QObject):
@@ -47,6 +53,7 @@ class AppUpdateBridge(QObject):
         self._stage_message = ""
         self._status_message = ""
         self._error_message = str(self._info.error or "")
+        self._mandatory_seen = self._info.available_version if manager.is_mandatory_restriction_active else ""
         self._restart_required = False
         self._cancel_event: threading.Event | None = None
         self._startup_timer = QTimer(self)
@@ -99,6 +106,14 @@ class AppUpdateBridge(QObject):
     @Property(str, notify=changed)
     def releaseNotes(self) -> str:
         return format_notes_tr(self._info.notes_tr)
+
+    @Property("QStringList", notify=changed)
+    def summaryPoints(self) -> list[str]:
+        return note_points(self._info.notes_tr)
+
+    @Property(str, notify=changed)
+    def updateSizeText(self) -> str:
+        return size_text(int(self._info.archive_size or 0))
 
     @Property(str, notify=changed)
     def releaseUrl(self) -> str:
@@ -197,6 +212,8 @@ class AppUpdateBridge(QObject):
     def _on_check_finished(self, info: AppReleaseInfo) -> None:
         self._checking = False
         self._info = info
+        if info.level == "mandatory" and info.mandatory_verified:
+            self._mandatory_seen = info.available_version
         self._error_message = str(info.error or "")
         if info.update_available and info.signature_verified:
             self._status_message = (
@@ -205,6 +222,8 @@ class AppUpdateBridge(QObject):
             if self._notifications_enabled():
                 self.manager.notify_available_update(info)
         elif info.offline:
+            if self._mandatory_seen and is_newer_stable(self._mandatory_seen, self.manager.current_version):
+                QTimer.singleShot(MANDATORY_RETRY_MS, self, self.checkNow)  # kısa bir kesinti zorunlu sürümü saatlerce ertelemesin
             self._status_message = "İnternet veya GitHub erişimi yok; uygulama çevrimdışı olarak sorunsuz çalışmaya devam eder."
         elif info.error:
             self._status_message = info.error
@@ -219,6 +238,20 @@ class AppUpdateBridge(QObject):
         if self._info.available_version:
             self.manager.dismiss_version(self._info.available_version)
         self.changed.emit()
+
+    @Slot()
+    def skipVersion(self) -> None:
+        if self.mandatoryActive or not self._info.available_version:
+            return
+        self.manager.skip_version(self._info.available_version)
+        self._status_message = f"{self._info.available_version} sürümü bir daha sorulmayacak. İstersen buradan kurabilirsin."
+        self.changed.emit()
+
+    @Slot()
+    def quitApp(self) -> None:
+        app = QCoreApplication.instance()
+        if app is not None and not self._installing:
+            app.quit()
 
     @Slot()
     def startUpdate(self) -> None:

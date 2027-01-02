@@ -9696,6 +9696,10 @@ class Controller(QObject):
                 return True
         if cancel_request(text) and (self._busy or self._network.busy) and not (self._vision_capture or self._vision_sending or self._pending_vision or self._watch_background):
             self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='text_cancel');return True
+        if text and not self._busy and getattr(getattr(self, '_app_updates', None), 'mandatoryActive', False) is True:
+            # The window is covered by the update; a voice command must not work around it.
+            self._append_local_assistant_reply('Devam etmek için Yaver’i güncellemen gerekiyor.', user_text=text)
+            return True
         dropped = self._cancel_quota_wait(text)
         if dropped:
             self._append_local_assistant_reply(dropped, user_text=text)

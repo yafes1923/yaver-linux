@@ -193,6 +193,18 @@ def format_notes_tr(notes: str) -> str:
                        for _, _, name, lines in sorted(groups, key=lambda g: g[0]) if name or lines)
 
 
+def note_points(notes: str, limit: int = 3) -> list[str]:
+    """Sürüm notunun ilk kısa maddeleri; madde yoksa ilk cümlesi."""
+    lines = [re.sub(r"[*_`]|https?://\S+", "", ln).strip() for ln in format_notes_tr(notes).splitlines()]
+    points = [ln[2:].strip() for ln in lines if ln.startswith("• ") and len(ln) > 3]
+    plain = [ln for ln in lines if ln and not ln.startswith("#") and _note_heading(ln) is None]
+    return points[:limit] or plain[:1]
+
+
+def size_text(size: int) -> str:
+    return f"{size / 1_000_000:.1f} MB".replace(".", ",") if size >= 100_000 else f"{max(1, size // 1000)} KB" if size > 0 else ""
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -607,7 +619,18 @@ class AppUpdateManager:
             self.state["deferred_until"] = (datetime.now(timezone.utc) + timedelta(hours=DEFER_HOURS)).isoformat()
             self._save_state()
 
+    def skip_version(self, version: str) -> None:
+        """Kullanıcı bu sürümü istemiyor: daha yenisi çıkana kadar sorulmaz. Ayarlar'dan yine kurulabilir."""
+        with self._lock:
+            self.state["skipped_version"] = str(version or "").strip()
+            self._save_state()
+
+    def is_skipped(self, version: str) -> bool:
+        return bool(version) and version == self.state.get("skipped_version") and not self.is_mandatory_restriction_active
+
     def is_deferred(self, version: str) -> bool:
+        if self.is_skipped(version):
+            return True
         if not version or version != self.state.get("dismissed_version") or self.is_mandatory_restriction_active:
             return False
         try:
@@ -680,6 +703,8 @@ class AppUpdateManager:
             return False
         with self._lock:
             if str(self.state.get("notified_version") or "").strip() == candidate.available_version:
+                return False
+            if self.is_skipped(candidate.available_version):
                 return False
         title, body = self._format_update_notification(candidate)
         urgency = "critical" if (candidate.level == "mandatory" and candidate.mandatory_verified) else "normal"

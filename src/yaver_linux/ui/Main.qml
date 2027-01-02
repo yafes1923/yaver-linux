@@ -57,7 +57,7 @@ ApplicationWindow {
     function togglePalette() {
         var palette = paletteLoader.item
         if (palette && palette.opened) { palette.close(); return }
-        if (_popupHasFocus()) return
+        if (_popupHasFocus() || updateNotice.blocking) return
         paletteLoader.active = true
         paletteLoader.item.pages = pageKeys.map(function(key, i) {
             return { key: key, title: sections[i], words: key === "health" ? "Bilgisayarım" : "" }  // its name in the side bar
@@ -548,96 +548,6 @@ ApplicationWindow {
         anchors.topMargin: window.yaverFullscreen ? 0 : 18
         anchors.bottomMargin: window.yaverFullscreen ? 0 : 14
         spacing: window.yaverFullscreen ? 0 : (window.height < 850 ? 10 : 16)
-        // Doğrulanmış uygulama güncelleme şeridi (sistem ve bileşen güncellemelerinden bağımsız)
-        Rectangle {
-            id: appUpdateBanner
-            objectName: "appUpdateBanner"
-            visible: !window.yaverFullscreen && !!backend.appUpdates && backend.appUpdates.bannerVisible
-            Layout.fillWidth: true
-            implicitHeight: appUpdateBannerCol.implicitHeight + 18
-            radius: 10
-            color: (backend.appUpdates && backend.appUpdates.mandatoryActive) ? theme.dangerBg : theme.surfaceAlt
-            border.color: (backend.appUpdates && backend.appUpdates.mandatoryActive) ? theme.danger : theme.accent
-            ColumnLayout {
-                id: appUpdateBannerCol
-                anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 10
-                spacing: 6
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: 10
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: 2
-                        Text {
-                            objectName: "appUpdateBannerTitle"
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                            textFormat: Text.PlainText
-                            color: theme.text
-                            font.pixelSize: 13
-                            font.weight: Font.DemiBold
-                            text: backend.appUpdates && backend.appUpdates.restartRequired
-                                ? ("Yaver Linux güncellendi — değişiklikler için uygulamayı yeniden başlatın (bilgisayar yeniden başlatılmaz)")
-                                : ("Yeni Yaver Linux sürümü hazır: v" + (backend.appUpdates ? backend.appUpdates.currentVersion : "")
-                                    + " → v" + (backend.appUpdates ? backend.appUpdates.availableVersion : "")
-                                    + " · " + (backend.appUpdates ? backend.appUpdates.updateLevelLabel : ""))
-                        }
-                        Text {
-                            objectName: "appUpdateBannerSubtitle"
-                            Layout.fillWidth: true
-                            wrapMode: Text.WordWrap
-                            textFormat: Text.PlainText
-                            color: theme.textSecondary
-                            font.pixelSize: 12
-                            text: backend.appUpdates && backend.appUpdates.installing
-                                ? backend.appUpdates.stageMessage
-                                : (backend.appUpdates && backend.appUpdates.errorMessage.length > 0
-                                    ? backend.appUpdates.errorMessage
-                                    : (backend.appUpdates && backend.appUpdates.releaseNotes.length > 0
-                                        ? backend.appUpdates.releaseNotes.split("\n")[0]
-                                        : "İmzası doğrulanmış kararlı sürüm · Hesaplar, hafıza ve ayarlar korunur."))
-                        }
-                    }
-                    ActionButton {
-                        objectName: "bannerUpdateDetailsBtn"
-                        text: "Yenilikler"
-                        quiet: true
-                        visible: backend.appUpdates && !backend.appUpdates.restartRequired
-                        onClicked: appUpdateDialog.open()
-                    }
-                    ActionButton {
-                        objectName: "bannerUpdateNowBtn"
-                        text: backend.appUpdates && backend.appUpdates.installing ? "Güncelleniyor…" : "Şimdi Güncelle"
-                        primary: true
-                        visible: backend.appUpdates && !backend.appUpdates.restartRequired
-                        enabled: backend.appUpdates && !backend.appUpdates.installing && !backend.busy
-                        onClicked: backend.appUpdates.startUpdate()
-                    }
-                    ActionButton {
-                        objectName: "bannerUpdateLaterBtn"
-                        text: "Daha Sonra"
-                        quiet: true
-                        visible: backend.appUpdates && !backend.appUpdates.mandatoryActive && !backend.appUpdates.installing && !backend.appUpdates.restartRequired
-                        onClicked: backend.appUpdates.dismissForNow()
-                    }
-                    ActionButton {
-                        objectName: "bannerRestartAppBtn"
-                        text: "Yaver'i Yeniden Başlat"
-                        primary: true
-                        visible: backend.appUpdates && backend.appUpdates.restartRequired
-                        onClicked: backend.appUpdates.restartNow()
-                    }
-                }
-                UiProgress {
-                    objectName: "bannerUpdateProgress"
-                    visible: backend.appUpdates && backend.appUpdates.installing
-                    Layout.fillWidth: true
-                    from: 0; to: 1
-                    value: backend.appUpdates ? backend.appUpdates.progress : 0
-                }
-            }
-        }
-
         Loader {
             Layout.fillWidth: true
             active: window.pageKeys[window.page] !== "overview" && window.pageKeys[window.page] !== "yaver"
@@ -851,14 +761,21 @@ ApplicationWindow {
         footer: UiDialogActions {
             ActionButton {
                 objectName: "dialogUpdateLaterBtn"
-                text: "Daha Sonra"
+                text: "Daha sonra"
                 quiet: true
                 visible: backend.appUpdates && !backend.appUpdates.mandatoryActive && !backend.appUpdates.installing
                 onClicked: { backend.appUpdates.dismissForNow(); appUpdateDialog.close() }
             }
             ActionButton {
+                objectName: "dialogUpdateSkipBtn"
+                text: "Bu sürümü istemiyorum"
+                quiet: true
+                visible: backend.appUpdates && !backend.appUpdates.mandatoryActive && !backend.appUpdates.installing
+                onClicked: { backend.appUpdates.skipVersion(); appUpdateDialog.close() }
+            }
+            ActionButton {
                 objectName: "dialogUpdateNowBtn"
-                text: backend.appUpdates && backend.appUpdates.installing ? "Güncelleniyor…" : "Şimdi Güncelle"
+                text: backend.appUpdates && backend.appUpdates.installing ? "Güncelleniyor…" : "İndir ve güncelle"
                 primary: true
                 enabled: backend.appUpdates && !backend.appUpdates.installing && !backend.busy
                 onClicked: backend.appUpdates.startUpdate()
@@ -872,7 +789,7 @@ ApplicationWindow {
                 color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold
                 text: "Mevcut sürüm: v" + (backend.appUpdates ? backend.appUpdates.currentVersion : "")
                     + " → Yeni sürüm: v" + (backend.appUpdates ? backend.appUpdates.availableVersion : "")
-                    + " (" + (backend.appUpdates ? backend.appUpdates.updateLevelLabel : "") + ")"
+                    + " (" + (backend.appUpdates ? [backend.appUpdates.updateLevelLabel, backend.appUpdates.updateSizeText].filter(Boolean).join(", ") : "") + ")"
             }
             Text {
                 Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
@@ -902,6 +819,17 @@ ApplicationWindow {
         onAccepted: backend.voice.confirmApiTranscription(true)
         onRejected: backend.voice.confirmApiTranscription(false)
         contentItem: Text { text: "Bu ses kaydı (en fazla 20 saniye) OpenAI API’ye gönderilecek ve API bakiyenden ücret düşebilir. ChatGPT aboneliği bunu karşılamaz. Onay yalnızca bu kayıt içindir; sonraki kayıtlar için yeniden sorulur. İptal edersen kayıt gönderilmez."; wrapMode: Text.WordWrap; color: theme.text }
+    }
+    UpdateNotice {
+        id: updateNotice
+        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+        anchors.top: customTitleBar.bottom
+        z: 500
+        updates: backend.appUpdates
+        busy: backend.busy
+        quiet: window.yaverFullscreen
+        cardTop: 64
+        onDetailsRequested: appUpdateDialog.open()
     }
     // Built when it is needed and given back when it closes: most starts never show it.
     Loader {
