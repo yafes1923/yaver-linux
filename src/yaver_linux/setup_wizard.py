@@ -63,14 +63,15 @@ _STATE_VERSION = 4
 _V2_STEP_MAP = (1, 1, 2, 4, 6, 7)
 # What the first setup shows as one line each: (name, catalogue rows, system parts).
 SETUP_PARTS = (
-    ("Temel program", ("core_runtime", "chat", "desktop_entry", "guardian", "guardian_feeds"), ("admin", "signature", "keys", "sandbox", "download", "notify", "apps")),
+    ("Temel program", ("core_runtime", "desktop_entry", "guardian", "guardian_feeds"), ("admin", "signature", "keys", "sandbox", "download", "notify", "apps")),
     ("Ekran ve masaüstü denetimi", ("computer_use", "ocr"), ("portal", "screen", "clipboard", "access", "desktop")),
     ("Ses", ("voice", "piper_model", "whisper_model"), ("media", "audio")),
     ("Belge ve web okuma", ("documents", "web"), ("pdf",)),
 )
-# Without these Yaver cannot keep a key or run safely; anything else may fail without locking the user out.
-SETUP_CORE = frozenset({"core_runtime", "chat", "admin", "keys", "sandbox"})
-SETUP_MINIMAL = frozenset({"core_runtime", "admin", "keys", "sandbox", "portal", "screen"})
+# Without these no key can be kept, so the later steps could not be finished either. Anything else may fail after it was tried:
+# what needs the sandbox refuses to run without it, and an API key still works.
+SETUP_CORE = frozenset({"core_runtime", "keys"})
+SETUP_MINIMAL = frozenset({"core_runtime", *system_packages.MINIMAL})
 # Sürüm 3 → sürüm 4: "Arama" adımı 5. sıraya girdi, sonrakiler birer kaydı.
 _SEARCH_STEP = 4
 _MAX_HISTORY = 30
@@ -261,7 +262,7 @@ class WizardStateStore:
         if not isinstance(raw, dict):
             return state
         status = str(raw.get("status") or "not_started")
-        if status not in ("not_started", "in_progress", "completed"):
+        if status not in ("not_started", "in_progress", "completed", "skipped"):
             status = "not_started"
         state["status"] = status
         try:
@@ -288,8 +289,8 @@ class WizardStateStore:
             state["completedSteps"] = sorted(x for x in done if 0 <= x < _STEP_COUNT)
         if isinstance(raw.get("components"), dict):
             state["components"] = dict(raw["components"])
-        # Opened again from Settings, or left there by an older version after it had been finished once.
-        state["reopened"] = bool(raw.get("reopened", _STEP_COUNT - 1 in state["completedSteps"]))
+        # Opened again from Settings, or left half-way in an older version, which had only the full wizard.
+        state["reopened"] = bool(raw.get("reopened", state["completedSteps"]))
         prof = str(raw.get("installProfile") or "normal")
         state["installProfile"] = prof if prof in ("normal", "minimal") else "normal"
         if isinstance(raw.get("activeTransaction"), dict):
@@ -641,7 +642,8 @@ def component_catalog(
     has_codex = cli_setup.state("codex")["usable"]
     has_agy = cli_setup.state("antigravity_acp")["usable"]
     has_openai_key = bool(values.get("openaiApiConfigured"))
-    chat_ok = has_codex or has_agy or has_openai_key
+    has_free_key = bool(values.get("openrouterFreeConfigured"))
+    chat_ok = has_codex or has_agy or has_openai_key or has_free_key
     chat_parts = []
     if has_codex:
         chat_parts.append("Codex CLI")
@@ -649,6 +651,8 @@ def component_catalog(
         chat_parts.append("Antigravity (agy)")
     if has_openai_key:
         chat_parts.append("OpenAI API")
+    if has_free_key:
+        chat_parts.append("OpenRouter")
     chat_ok_detail = ("Kurulu: " + " · ".join(chat_parts) + " (hesap bağlantısı 4. adımda gerçek testle doğrulanır)") if chat_parts else ""
 
     voice_pkg_ok = _module("faster_whisper") and _module("piper")
@@ -1270,17 +1274,19 @@ def run_operational_verification(
     agy_ok = cli_setup.state("antigravity_acp")["usable"]
     secret_ok = bool(shutil.which("secret-tool"))
     openai_cfg = bool(values.get("openaiApiConfigured"))
+    free_cfg = bool(values.get("openrouterFreeConfigured"))
     prov_parts = [
         f"Codex CLI: {'var' if codex_ok else 'yok'}",
         f"agy CLI: {'var' if agy_ok else 'yok'}",
         f"OpenAI API: {'kayıtlı' if openai_cfg else 'yok'}",
+        f"OpenRouter: {'kayıtlı' if free_cfg else 'yok'}",
         f"KWallet (secret-tool): {'hazır' if secret_ok else 'yok'}",
         "hesap bağlantısı ayrıca 4. adımdaki gerçek testle doğrulanır",
     ]
     _add(
         "providers_status",
         "Yapay zekâ ve anahtar deposu durumu",
-        "pass" if (secret_ok and (codex_ok or agy_ok or openai_cfg)) else "warn",
+        "pass" if (secret_ok and (codex_ok or agy_ok or openai_cfg or free_cfg)) else "warn",
         " · ".join(prov_parts),
         t0,
     )
@@ -1387,6 +1393,10 @@ class SetupWizardBridge(QObject):
         if fresh_profile and not has_in_progress and profile_has_user_history(self._profile_dir):
             fresh_profile = False
 
+        if has_in_progress and not self._state["reopened"] and profile_has_user_history(self._profile_dir):
+            self._state["reopened"] = True  # has been using Yaver: the first setup must not lock this profile
+            self._safe_save_state()
+
         if has_in_progress and not skip_env:
             self._resumed = True
             if not self._state.get("lastNotice"):
@@ -1399,7 +1409,7 @@ class SetupWizardBridge(QObject):
             if self._prefs.values.get("ttsEngine") == "pocket" and not self.pocketAvailable:
                 self._prefs.set(ttsEngine="piper")
         else:
-            if not self._prefs.values.get("setupCompleted"):
+            if not self._prefs.values.get("setupCompleted") and self._state["status"] != "skipped":
                 self._prefs.set(setupCompleted=True)  # existing installation: never interrupt it
 
     def _allowed_rollback_roots(self) -> list[Path]:
@@ -1469,7 +1479,7 @@ class SetupWizardBridge(QObject):
 
     @Property(bool, notify=changed)
     def needed(self) -> bool:
-        return (not self._paused_this_session) and (not bool(self._prefs.values.get("setupCompleted")))
+        return not (self._paused_this_session or self._state["status"] == "skipped" or self._prefs.values.get("setupCompleted"))
 
     @Property(bool, notify=changed)
     def firstSetup(self) -> bool:
@@ -1500,18 +1510,35 @@ class SetupWizardBridge(QObject):
                         else "manual" if not any(m[3] for m in mine) else "failed" if self._setup_tried else "missing", "missing": [m[2] for m in mine]})
         return out
 
+    def _by_hand(self) -> list[str]:
+        """System parts that cannot be installed from here, such as on a Debian without pkexec, or could not be when it was tried."""
+        return [m[1] for m in self._setup_missing() if m[1] in system_packages.NEEDS and (self._setup_tried or not m[3])]
+
     @Property(str, notify=changed)
     def setupCommand(self) -> str:
-        """For what cannot be installed from here, such as on a Debian without pkexec: one line for a terminal."""
-        return system_packages.command_for([m[1] for m in self._setup_missing() if not m[3] and m[1] in system_packages.NEEDS])
+        """One line for a terminal; empty where the package names are not known."""
+        return system_packages.command_for(self._by_hand())
+
+    @Property(str, notify=changed)
+    def setupHelp(self) -> str:
+        """What is missing and how to get it, so that nobody is left in front of a button that cannot help."""
+        needs = self._by_hand()
+        if not needs:
+            return ""
+        what, must = system_packages.look_for(needs), " Anahtar deposu olmadan kurulum sürdürülemez." if "keys" in needs else ""
+        if self.setupCommand:
+            return f"Eksik paketler: {what}. Bir terminalde şunu çalıştır, sonra yeniden denetle. Yönetici yetkin yoksa bilgisayarın yöneticisinden iste.{must}"
+        return f"Bu dağıtımın paket adlarını Yaver bilmiyor. Eksik programlar: {what}. Dağıtımının yazılım merkezinden kur, sonra yeniden denetle.{must}"
 
     @Property(bool, notify=changed)
     def setupPartsReady(self) -> bool:
         """Installed, or tried and only parts are left that Yaver runs without; those are named on the last page."""
         if self._install_busy:
             return False
-        left = [m for m in self._setup_missing() if m[3]]
-        return not left or (self._setup_tried and not any(m[1] in SETUP_CORE for m in left))
+        left = self._setup_missing()
+        if any(m[1] in SETUP_CORE for m in left):
+            return False
+        return self._setup_tried or not any(m[3] for m in left)
 
     @Slot()
     def installSetupParts(self) -> None:
@@ -1524,6 +1551,8 @@ class SetupWizardBridge(QObject):
         needs = [m[1] for m in self._setup_missing() if m[3] and m[1] in system_packages.NEEDS]
         if needs:
             self._start_install_thread([{"id": "system_base", "label": "Sistem parçaları", "actionType": "system_base", "needs": needs}])
+        else:
+            self.refresh()
 
     @Property(bool, notify=changed)
     def resumed(self) -> bool:
@@ -1658,11 +1687,10 @@ class SetupWizardBridge(QObject):
 
     @Property("QStringList", notify=changed)
     def missingParts(self) -> list[str]:
-        """What a normal installation still lacks; the last page names it instead of calling the setup complete."""
-        if self.installProfile == "minimal":
-            return []
+        """What the chosen installation still lacks; the last page names it instead of calling the setup complete."""
         rows = [row["label"] for row in self._build_catalog() if row["tier"] == "required" and not row["ok"] and row["id"] not in system_packages.NEEDS]
-        return rows + [system_packages.NEEDS[need][0] for need in system_packages.missing()]
+        return rows + [system_packages.NEEDS[need][0] for need in system_packages.missing()
+                       if self.installProfile == "normal" or need in SETUP_MINIMAL]
 
     @Property(bool, notify=changed)
     def installBusy(self) -> bool:
@@ -1742,6 +1770,17 @@ class SetupWizardBridge(QObject):
         self._paused_this_session = True
         self._state["status"] = "in_progress"
         self._state["lastNotice"] = f"İlerleme kaydedildi (Adım {self.currentStep + 1}). Bir sonraki açılışta buradan devam edersiniz."
+        self._safe_save_state()
+        self.changed.emit()
+
+    @Slot()
+    def skip(self) -> None:
+        """"Atla" in the full wizard: it does not open by itself again, but the setup is not called completed.
+        The first setup has no way around it."""
+        if self.firstSetup:
+            return
+        self._state["status"] = "skipped"
+        self._state["lastError"] = ""
         self._safe_save_state()
         self.changed.emit()
 
@@ -1962,7 +2001,7 @@ class SetupWizardBridge(QObject):
                         errors.append(msg)  # the others do not depend on it
                 if errors or (installed_labels and not self._cancel_event.is_set()):
                     if installed_labels:
-                        self._state["lastNotice"] = "Kurulum tamamlandı: " + ", ".join(installed_labels) + "."
+                        self._state["lastNotice"] = "Kuruldu: " + ", ".join(installed_labels) + "."
                     self._state["lastError"] = " · ".join(errors)
                     self._safe_save_state()
             finally:
@@ -2163,7 +2202,7 @@ class SetupWizardBridge(QObject):
             if self._cancel_event.is_set():
                 return False, "Tehdit akışı güncellemesi iptal edildi."
             res = GuardianFeedManager(self._profile_dir).update_feeds(force=True, allow_network=True)
-            if res.get("ok") or res.get("offline_fallback"):
+            if (res.get("ok") or res.get("offline_fallback")) and _guardian_feed_ready(self._profile_dir)[0]:
                 msg = str(res.get("summary_tr") or "Guardian tehdit veritabanı güncellendi.")
                 self._commit_transaction(comp_id, None, msg)
                 return True, msg
@@ -2188,8 +2227,20 @@ class SetupWizardBridge(QObject):
         flags = ["--quiet", "--python", sys.executable] if uv else ["--no-input", "--disable-pip-version-check"]
         # A wheel installation has no source at its root: the installed package's own extra is asked for.
         source = (self._project_root / "pyproject.toml").is_file()
-        cmd = [*tool, "install", *flags, *(["-e", f"{self._project_root}[{extra}]"] if source else [f"yaver-linux[{extra}]"])]
+        cmd = [*tool, "install", *flags, f"yaver-linux[{extra}]"]
+        locked = None
         try:
+            if source:  # the same rule as kur.sh: only archives whose sha256 is recorded in packaging/kilit
+                fd, name = tempfile.mkstemp(prefix="yaver-kilit-", suffix=".txt")
+                os.close(fd)
+                locked = Path(name)
+                pick = subprocess.run([sys.executable, str(self._project_root / "tools/locked_requirements.py"), "--extras", extra, "--output", name],
+                                      capture_output=True, text=True, timeout=60, check=False)
+                if pick.returncode != 0:
+                    return False, self._abort_transaction(comp_id, None, f"Eklenti kurulamadı ({extra}): paket kilidi okunamadı.")
+                cmd = [*tool, "install", *flags, "--require-hashes", "--no-deps", "--only-binary", ":all:", "-r", name]
+                if pick.stdout.strip() == "0":
+                    cmd = [sys.executable, "-c", ""]  # every package is already there; only the look below is left
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             self._active_proc = proc
             ticks = 0
@@ -2211,12 +2262,36 @@ class SetupWizardBridge(QObject):
                     subprocess.run([*tool, "uninstall", *(["--python", sys.executable] if uv else ["-y"]), *added], capture_output=True, text=True, timeout=60, check=False)
                 err_tail = (stderr or "").strip().splitlines()[-1:] or ["Kurulum iptal edildi veya hata verdi."]
                 return False, self._abort_transaction(comp_id, None, f"Eklenti kurulamadı ({extra}): {err_tail[0][:180]}")
-            progress_cb(0.95, f"[{extra}] paketi doğrulandı.")
+            if source:
+                progress_cb(0.95, f"[{extra}] deneniyor…")
+                if problem := self._extra_problem(extra):
+                    return False, self._abort_transaction(comp_id, None, f"Eklenti kuruldu ama çalışmıyor: {problem}")
+                self._remember_extra(extra)
             self._commit_transaction(comp_id, None, f"Python eklentisi [{extra}] kullanıcı ortamına kuruldu.")
             return True, f"[{extra}] bileşeni kuruldu."
         except Exception as exc:
             self._active_proc = None
             return False, self._abort_transaction(comp_id, None, f"Python kurulumu başarısız: {exc}")
+        finally:
+            if locked:
+                locked.unlink(missing_ok=True)
+
+    def _extra_problem(self, extra: str) -> str:
+        """Loads it in a process of its own; what was just installed must work, not only be there."""
+        look = subprocess.run([sys.executable, "-m", "yaver_linux.install_check", extra], capture_output=True, text=True, timeout=180, check=False,
+                              env={**os.environ, "PYTHONPATH": str(self._project_root / "src")})
+        return look.stdout.strip()[:200] if look.returncode == 0 else f"{extra} denetlenemedi"
+
+    def _remember_extra(self, extra: str) -> None:
+        """`kur.sh --guncelle` updates only the features recorded here."""
+        record = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "yaver-linux/installed-extras"
+        if self._isolated_profile or not record.is_file():
+            return
+        names = [e for e in record.read_text(encoding="utf-8").strip().split(",") if e]
+        if extra not in names:
+            fresh = record.with_name(".installed-extras.new")
+            fresh.write_text(",".join([*names, extra]) + "\n", encoding="utf-8")
+            os.replace(fresh, record)
 
     # ---- Final Stage: Real Operational Verification ----
 

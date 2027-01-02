@@ -162,8 +162,10 @@ class FirstSetupRuleTests(unittest.TestCase):
             wiz.installSetupParts()
             self.assertTrue(wiz.property("setupPartsReady"))
             self.assertEqual([p["missing"] for p in wiz.property("setupParts")][-1], ["PDF metni okuma"])
-            gone.return_value = ["sandbox"]
+            gone.return_value = ["keys"]
             self.assertFalse(wiz.property("setupPartsReady"))
+            gone.return_value = ["sandbox"]  # an API key still works without it
+            self.assertTrue(wiz.property("setupPartsReady"))
             sp.can_install.return_value = False  # nothing here can install it: named, not a dead end
             self.assertTrue(wiz.property("setupPartsReady"))
             with mock.patch.object(sp, "manager", return_value="apt"):

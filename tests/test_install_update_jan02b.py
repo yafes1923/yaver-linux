@@ -1,154 +1,278 @@
-"""Kurulum, bağımlılık ve güncelleme: paketlerle birlikte geri dönüş, tek depolu yardımcı güncellemesi, özetli eklenti kurulumu,
+"""Kurulum ve bağımlılıklar: tek depolu yardımcı güncellemesi, özetli eklenti kurulumu, sihirbazın çıkmazları,
 türev dağıtımlar ve kurulumun son sözü. Hiçbir sınama gerçek paket kurmaz ya da gerçek kullanıcı klasörüne yazmaz."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
 from unittest import mock
-import venv
 
-import test_update_recovery_dec29 as recovery
-from yaver_linux import app_updates as au
+from PySide6.QtCore import QCoreApplication
+
+import test_first_setup_jan02 as first
+import test_install_scripts_dec21 as scripts
+from yaver_linux import install_check, setup_wizard as W, system_info, system_packages as sp
+from yaver_linux.actions import privileged_setup as root_helper
+from yaver_linux.preferences import Preferences
 
 ROOT = Path(__file__).resolve().parents[1]
-DIGEST = "--hash=sha256:" + "a" * 64
-MAIN = ('from yaver_linux import __version__\nfrom yaver_linux.parca import SURUM\nimport paket\n'
-        'assert paket.SURUM == SURUM == __version__, paket.SURUM\nprint("acildi", __version__)\n')
-# pip gibi: eskisini siler, yenisini yazar.
-KUR = '''cd .venv/lib/python3*/site-packages && rm -r paket && {between} mkdir paket && echo 'SURUM = "0.2.0"' > paket/__init__.py && touch yeni.py
-mkdir -p "$XDG_STATE_HOME/yaver-linux/kilit" && echo yeni > "$XDG_STATE_HOME/yaver-linux/install-fingerprint"
-'''
 
 
-class Fixture(recovery.UpdateRecoveryTests):
-    """Kurulumu kullanılır, sınamaları yinelenmez."""
+class HelperUpdateTests(unittest.TestCase):
+    """Yalnız sahte çalıştırıcı: gerçek pacman bu sınamada hiç çalışmaz."""
+
+    def update(self, settings=None, install=0):
+        calls, confs = [], set()
+        said = {"DBPath": "/var/lib/pacman/", "GPGDir": "/etc/pacman.d/gnupg/", "Architecture": "x86_64\nx86_64_v3", **(settings or {})}
+
+        def run(argv, **_):
+            calls.append(argv)
+            if "--config" in argv:
+                path = Path(argv[argv.index("--config") + 1])
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                confs.add(path.read_text())
+            out = {"-Q": "yaver-linux-helpers 0.4.0-1", "-Sp": "0.5.0-1", "0.5.0-1": "1"}.get(argv[1], "")
+            if argv[0].endswith("pacman-conf"):
+                out = said.get(argv[1], "")
+            return types.SimpleNamespace(returncode=install if argv[1] == "-S" else 0, stdout=out, stderr="olmadı" if install else "")
+        try:
+            with mock.patch.object(root_helper, "check_helper_repository"), mock.patch.object(root_helper, "_snapshot", return_value=""):
+                root_helper.update_helpers(run=run)
+        finally:
+            self.calls, self.confs = calls, confs
+
+    def test_only_the_signed_yaver_repository_is_refreshed_and_used(self):
+        self.update()
+        work = [a for a in self.calls if a[0] == "/usr/bin/pacman" and a[1].startswith("-S")]
+        self.assertEqual([a[1] for a in work], ["-Sy", "-Sp", "-S"])
+        self.assertTrue(all("--config" in a for a in work))
+        (conf,) = self.confs
+        self.assertEqual([ln for ln in conf.splitlines() if ln.startswith("[")], ["[options]", "[yaver-local]"])
+        self.assertEqual([ln for ln in conf.splitlines() if "SigLevel" in ln], ["SigLevel = Required TrustedOnly"] * 2)
+        self.assertEqual([ln for ln in conf.splitlines() if "Server" in ln or "Include" in ln], ["Server = file:///var/lib/yaver-repo"])
+        for line in ("DBPath = /var/lib/pacman/", "GPGDir = /etc/pacman.d/gnupg/", "Architecture = x86_64", "Architecture = x86_64_v3"):
+            self.assertIn(line, conf.splitlines())  # kilit, veritabanı ve anahtarlık sisteminki
+
+    def test_a_strange_setting_or_a_failed_install_stops_it(self):
+        with self.assertRaises(root_helper.SetupError):
+            self.update({"CacheDir": "/x;[core]"})
+        self.assertFalse([a for a in self.calls if a[0] == "/usr/bin/pacman"])
+        with self.assertRaisesRegex(root_helper.SetupError, "olmadı"):
+            self.update(install=1)
 
 
-for _name in [n for n in dir(Fixture) if n.startswith("test_")]:
-    setattr(Fixture, _name, None)
+class DerivativeTests(unittest.TestCase):
+    RELEASES = (("linuxmint", "ubuntu debian", "apt"), ("pop", "ubuntu debian", "apt"), ("zorin", "ubuntu", "apt"), ("neon", "ubuntu", "apt"),
+                ("ubuntu", "debian", "apt"), ("zorin", "", "apt"), ("endeavouros", "arch", "pacman"), ("manjaro", "", "pacman"),
+                ("cachyos", "arch", "pacman"), ("nobara", "fedora", "dnf"), ("opensuse-leap", "suse opensuse", ""))
+
+    def test_every_place_picks_the_same_package_manager(self):
+        script = 'source "$1"; yaver_detect_platform; echo "$YAVER_OS_FAMILY"'
+        families = {"apt": "debian", "pacman": "arch", "dnf": "fedora", "": "suse"}
+        for name, like, manager in self.RELEASES:
+            with self.subTest(name=name, like=like), tempfile.TemporaryDirectory() as tmp:
+                release = {"ID": name, "ID_LIKE": like}
+                self.assertEqual(sp.family_manager(release), manager)
+                self.assertEqual(system_info.software_info(release, lambda cmd: f"/usr/bin/{cmd}")["packageManager"], manager or "Doğrulanamadı")
+                (Path(tmp) / "os-release").write_text(f'ID={name}\nID_LIKE="{like}"\n')
+                out = subprocess.run(["bash", "-c", script, "-", str(ROOT / "lib_yaver_paths.sh")], capture_output=True, text=True,
+                                     env={**os.environ, "HOME": tmp, "YAVER_OS_RELEASE_FILE": f"{tmp}/os-release"}, check=True).stdout
+                self.assertEqual(out.strip(), families[manager])
 
 
-class PackageRollbackTests(Fixture):
-    between = ""
-
+class LastWordTests(unittest.TestCase):
     def setUp(self):
-        super().setUp()
-        self.records = self.base / "durum/yaver-linux"
-        os.environ.update(XDG_STATE_HOME=str(self.base / "durum"), HOME=str(self.base / "ev"))
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
 
-    def tree(self, root, version):
-        super().tree(root, version)
-        (root / "src/yaver_linux/__main__.py").write_text(MAIN)
-        lock = root / "packaging/kilit/cekirdek.txt"
-        lock.parent.mkdir(parents=True)
-        lock.write_text(f"paket=={version} \\\n    {DIGEST}\n")
-        if version == "0.2.0":
-            (root / "kur.sh").write_text(KUR.format(between=self.between))
-        return root
+    def test_minimal_and_single_part_installs_name_what_is_missing(self):
+        iso = scripts._Isolated(self.home)
+        for args in (("--minimal",), ("--bilesen", "ses")):
+            out = iso.install(*args, YAVER_TEST_MISSING="Parola penceresi").stdout
+            self.assertIn("şunlar eksik: Parola penceresi", out)
+            self.assertNotIn("Kurulum tamamlandı!", out)
+        # Sistemin Python'u yükselmiş gibi: ortam yeniden kurulur.
+        lib = iso.venv / "lib" / f"python{sys.version_info[0]}.{sys.version_info[1]}"
+        lib.rename(lib.with_name("python3.1"))
+        out = iso.install("--minimal")
+        self.assertIn("bozuk sanal ortam", out.stdout, out.stderr)
+        self.assertIn("Kurulum tamamlandı!", out.stdout)
+        self.assertTrue((lib / "site-packages").is_dir())
 
-    def prepare(self):
-        info, mgr = super().prepare()
-        venv.create(self.app / ".venv", symlinks=True)
-        self.site = au._site_packages(self.app / ".venv")
-        (self.site / "paket").mkdir()
-        (self.site / "paket/__init__.py").write_text('SURUM = "0.1.0"\n')
-        mgr.run_kur_sh = True
-        return info, mgr
+    def test_installed_but_unusable_sandbox_is_missing(self):
+        for works in (True, False):
+            with mock.patch.object(sp, "missing", return_value=["pdf", "admin"]), mock.patch.object(sp, "sandbox_works", return_value=works), \
+                    mock.patch("builtins.print") as said:
+                sp.main(["eksik", "minimal"])
+            self.assertEqual(said.call_args.args[0], "Parola penceresi" + ("" if works else ", Yalıtım araçları (kurulu, ama bu sistemde çalışmıyor)"))
 
-    def launch_env(self):
-        return dict(os.environ, YAVER_VENV=str(self.app / ".venv"), PYTHONDONTWRITEBYTECODE="1")
-
-    def keep(self, version):
-        shutil.copytree(self.app, self.base / f"asil-{version}", symlinks=True)
-
-    def put(self, version):
-        shutil.rmtree(self.app)
-        shutil.copytree(self.base / f"asil-{version}", self.app, symlinks=True)
-
-    def test_rollback_brings_the_old_packages_back(self):
-        info, mgr = self.prepare()
-        self.assertTrue(mgr.install_update(info).ok)
-        self.assertEqual(self.launch().stdout.strip(), "acildi 0.2.0")
-        result = mgr.rollback_last_update()
-        self.assertTrue(result.ok, result.error)
-        self.assertNotIn("geri-al", result.message_tr)
-        opened = self.launch()
-        self.assertEqual(opened.stdout.strip(), "acildi 0.1.0", opened.stderr)
-        self.assertFalse((self.site / "yeni.py").exists())
-        self.assertFalse((self.records / "install-fingerprint").exists())  # kur.sh "paketler güncel" diyemez
-        self.assertIn("paket==0.1.0", (self.records / "kilit/cekirdek.txt").read_text())
-        self._assert_user_data_intact()
-
-    def test_app_and_packages_agree_after_dying_at_any_step_of_an_update(self):
-        info, mgr = self.prepare()
-        self.keep("0.1.0")
-        shutil.copytree(self.base / "rel-0.2.0", self.base / "asil-0.2.0")
-
-        def reset():
-            self.put("0.1.0")
-            shutil.rmtree(self.base / "state/app-update-backups", ignore_errors=True)  # aynı saniyede aynı ad
-
-        self.assertGreater(self.check_every_step(lambda: mgr.install_update(info), reset, {"0.1.0", "0.2.0"}), 20)
-        self.assertIn("0.2.0", self.launch().stdout)
-
-    def test_app_and_packages_agree_after_dying_at_any_step_of_a_rollback(self):
-        info, mgr = self.prepare()
-        self.keep("0.1.0")
-        self.assertTrue(mgr.install_update(info).ok)
-        self.keep("0.2.0")
-        self.assertGreater(self.check_every_step(mgr.rollback_last_update, lambda: self.put("0.2.0"), {"0.1.0"}), 20)
-
-    def test_killed_or_failed_while_packages_change(self):
-        for between, alive in (("kill -9 $PPID; exit 1;", False), ("exit 3;", True)):
-            with self.subTest(between=between):
-                self.between = between
-                shutil.rmtree(self.base / "rel-0.2.0", ignore_errors=True)
-                shutil.rmtree(self.base / "state", ignore_errors=True)
-                info, mgr = self.prepare()
-                pid = os.fork()
-                if pid == 0:
-                    try:
-                        mgr.install_update(info)
-                    finally:
-                        os._exit(0)
-                self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0, alive)
-                self.assertEqual((self.app / au.PENDING_MARKER).exists(), not alive)
-                opened = self.launch()
-                self.assertEqual(opened.stdout.strip(), "acildi 0.1.0", opened.stderr)
-
-    def test_says_so_when_the_packages_cannot_come_back(self):
-        info, mgr = self.prepare()
-        self.assertTrue(mgr.install_update(info).ok)
-        shutil.rmtree(self.app / ".venv" / au.PACKAGE_BACKUPS)  # ortam yeniden kurulmuş
-        result = mgr.rollback_last_update()
-        self.assertTrue(result.ok)
-        self.assertIn(f"{self.app}/kur.sh --geri-al", result.message_tr)
-
-    def test_only_the_last_package_backup_stays_and_it_shares_the_disk(self):
-        info, mgr = self.prepare()
-        old = self.app / ".venv" / au.PACKAGE_BACKUPS / "eski"
-        old.mkdir(parents=True)
-        before = (self.site / "paket/__init__.py").stat().st_ino
-        result = mgr.install_update(info)
-        kept = list(old.parent.iterdir())
-        self.assertEqual([p.name for p in kept], [Path(result.backup_dir).name])
-        self.assertEqual((kept[0] / self.site.parent.name / "paket/__init__.py").stat().st_ino, before)
-
-    def test_kur_sh_updates_the_environment_yaver_runs_in(self):
-        _, mgr = self.prepare()
-        (self.app / "kur.sh").write_text('printf "%s " "$@" > "$XDG_STATE_HOME/../secenekler"\n')
-        for env, said in ((self.app / ".venv", False), (self.base / "baska", True)):
-            mgr.venv = env
-            with mgr._exclusive() as fd:
-                mgr._run_kur_sh(dict(os.environ, XDG_STATE_HOME=str(self.base / "state")), fd)
-            self.assertEqual(f"--venv {env}" in (self.base / "secenekler").read_text(), said)
+    def test_missing_models_and_libraries_are_named(self):
+        (self.home / ".models").mkdir()
+        self.assertEqual(install_check.missing_files(["voice", "web"], self.home, full=False), ["Türkçe Piper sesi", "Whisper konuşma tanıma modeli"])
+        with mock.patch.object(install_check.platform, "machine", return_value="x86_64"), mock.patch.dict(os.environ, PLAYWRIGHT_BROWSERS_PATH=""):
+            self.assertEqual(install_check.missing_files(["browser"], self.home, full=True), ["Chromium", "Masaüstü kontrol motoru"])
+        with mock.patch.object(install_check.importlib, "import_module", side_effect=ImportError("libEGL.so.1: cannot open shared object file")):
+            self.assertEqual(install_check._problem("Pencere", ("x",)), "Pencere (x: libEGL.so.1)")
 
 
-del Fixture
+class WizardTests(unittest.TestCase):
+    def setUp(self):
+        self.qt = QCoreApplication.instance() or QCoreApplication([])
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+
+    def wizard(self, fresh=False, **more):
+        return W.SetupWizardBridge(Preferences(self.home), fresh_profile=fresh, **{"isolated_profile": True, "models_dir": self.home / "models", **more})
+
+    def state(self, **fields):
+        (self.home / "setup-wizard-state.json").write_text(json.dumps({"version": 4, "status": "in_progress", "currentStep": 3, **fields}))
+
+    def history(self):
+        import sqlite3
+        db = sqlite3.connect(self.home / "memory.sqlite3")
+        db.execute("CREATE TABLE messages(id)")
+        db.execute("INSERT INTO messages VALUES(1)")
+        db.commit()
+        db.close()
+
+    def test_someone_who_paused_an_older_wizard_is_not_locked_in(self):
+        self.state(completedSteps=[0, 1, 2])  # 0.4.1: "reopened" yoktu
+        wiz = self.wizard()
+        self.assertTrue(wiz.property("needed"))
+        self.assertFalse(wiz.property("firstSetup"))
+        wiz.pauseForLater()
+        self.assertFalse(wiz.property("needed"))
+        self.state(completedSteps=[], reopened=False)  # yeni kurulum yarıda: kısa kurulum sürer
+        self.assertTrue(self.wizard().property("firstSetup"))
+        self.history()
+        self.assertFalse(self.wizard().property("firstSetup"))
+
+    def test_skipping_closes_the_wizard_without_calling_it_completed(self):
+        first_time = self.wizard(fresh=True)
+        first_time.skip()
+        self.assertTrue(first_time.property("firstSetup"))  # ilk kurulumda atlama yok
+        first_time.finish()
+        first_time.reopen()
+        first_time.skip()
+        for wiz in (first_time, self.wizard()):
+            self.assertFalse(wiz.property("needed"))
+            self.assertEqual(json.loads((self.home / "setup-wizard-state.json").read_text())["status"], "skipped")
+            self.assertFalse(Preferences(self.home).values["setupCompleted"])
+        wiz.reopen()
+        self.assertTrue(wiz.property("needed"))
+        qml = (ROOT / "src/yaver_linux/ui/SetupWizard.qml").read_text()
+        self.assertNotIn("finish()", qml[qml.index('"wizardSkip"'):qml.index('"wizardPause"')])
+
+    def missing(self, needs, manager="apt", can=True):
+        for patch in (mock.patch.object(sp, "missing", return_value=needs), mock.patch.object(sp, "manager", return_value=manager),
+                      mock.patch.object(sp, "can_install", return_value=can)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_part_that_will_not_install_is_explained(self):
+        self.missing(["keys", "sandbox"])
+        wiz = self.wizard(fresh=True)
+        with mock.patch.object(wiz, "_start_install_thread"), mock.patch.object(wiz, "_build_catalog", return_value=[]):
+            self.assertEqual(wiz.property("setupHelp"), "")  # önce "Kur" denenir
+            wiz.installSetupParts()
+            self.assertFalse(wiz.property("setupPartsReady"))  # anahtarlık olmadan sonraki adımlar bitmez
+            self.assertIn("libsecret-tools, bubblewrap, xdg-dbus-proxy", wiz.property("setupHelp"))
+            self.assertEqual(wiz.property("setupCommand"), "sudo apt install libsecret-tools bubblewrap xdg-dbus-proxy")
+            sp.missing.return_value = ["sandbox"]
+            self.assertTrue(wiz.property("setupPartsReady"))
+            self.assertIn("bubblewrap", wiz.property("setupHelp"))
+
+    def test_an_unknown_distribution_names_the_programs(self):
+        self.missing(["keys", "sandbox"], manager="", can=False)
+        wiz = self.wizard(fresh=True)
+        self.assertFalse(wiz.property("setupPartsReady"))
+        self.assertEqual(wiz.property("setupCommand"), "")
+        self.assertIn("Eksik programlar: secret-tool, bwrap, xdg-dbus-proxy", wiz.property("setupHelp"))
+
+    def screen(self, extra_wiz, body):
+        code = first.CODE[:first.CODE.index("fits = []; log = []")] + body
+        code = code.replace('property string setupCommand: "";', f'property string setupCommand: ""; {extra_wiz}')
+        run = subprocess.run([sys.executable, "-c", code, str(ROOT), "-", "480", "560"], capture_output=True, text=True, timeout=90,
+                             env={**os.environ, "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software", "PYTHONPATH": str(ROOT / "src")})
+        line = next((x for x in run.stdout.splitlines() if x.startswith("SONUC")), "")
+        self.assertTrue(line, run.stderr[-2000:])
+        return json.loads(line.removeprefix("SONUC"))
+
+    def test_last_screen_does_not_say_ready_when_a_check_failed(self):
+        for status, title in (("fail", "Yaver açılabilir, ama eksik var"), ("pass", "Yaver hazır")):
+            got = self.screen(f'property var verificationItems: [{{status: "{status}", title: "Yalıtım"}}];', """
+w.setProperty("setupParts", []); setup.setProperty("step", 3); spin(80)
+print("SONUC" + json.dumps({"title": find("firstSetupTitle").property("text"), "said": said}), flush=True); os._exit(0)
+""")
+            self.assertEqual(got, {"title": title, "said": []})
+
+    def test_first_screen_offers_a_recheck_when_nothing_can_be_installed(self):
+        got = self.screen('property string setupHelp: "Eksik programlar: secret-tool";', """
+w.setProperty("setupParts", [{"name": "Temel program", "state": "manual", "missing": ["Anahtar"]}]); w.changed.emit(); spin(80)
+print("SONUC" + json.dumps({"button": button(), "help": find("firstSetupHelp").property("text"), "command": find("firstSetupCommand").isVisible(),
+    "recheck": find("firstSetupRecheck").isVisible(), "said": said}), flush=True); os._exit(0)
+""")
+        self.assertEqual(got, {"button": ["Yeniden denetle", True], "help": "Eksik programlar: secret-tool", "command": False, "recheck": True, "said": []})
+
+    def test_the_ai_is_not_an_installation_part_and_a_free_key_counts(self):
+        self.assertNotIn("chat", [cid for _, ids, _ in W.SETUP_PARTS for cid in ids])
+        with mock.patch.object(W.cli_setup, "state", return_value={"usable": False}):
+            for values, ok in (({}, False), ({"openrouterFreeConfigured": True}, True)):
+                row = next(r for r in W.component_catalog(values, profile_dir=self.home, models_dir=self.home) if r["id"] == "chat")
+                self.assertEqual(row["ok"], ok)
+
+    def test_a_minimal_installation_names_its_missing_parts(self):
+        self.missing(["keys", "pdf"])
+        wiz = self.wizard(fresh=True)
+        self.assertEqual(wiz.property("missingParts"), ["Güvenli anahtar deposu aracı", "PDF metni okuma"])
+        wiz.setInstallProfile("minimal")
+        self.assertEqual(wiz.property("missingParts"), ["Güvenli anahtar deposu aracı"])
+
+    def pip_extra(self, problem="", picked="1"):
+        """pip ve denetim sahtedir; kilit dosyasını okuyan araç gerçektir."""
+        wiz = self.wizard(isolated_profile=False, project_root=ROOT)
+        seen, real = {}, subprocess.run
+        proc = mock.Mock(returncode=0, **{"poll.return_value": 0, "communicate.return_value": ("", "")})
+
+        def popen(cmd, **_):
+            seen["cmd"], seen["lines"] = cmd, Path(cmd[-1]).read_text() if "-r" in cmd else ""
+            return proc
+
+        def run(cmd, **more):
+            if "yaver_linux.install_check" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, problem + "\n", "")
+            done = real([sys.executable, "-c", "import importlib.metadata as m, runpy, sys\n"
+                         "def none(_): raise m.PackageNotFoundError\nm.distribution = none\nsys.argv = sys.argv[1:]\nrunpy.run_path(sys.argv[0], run_name='__main__')",
+                         *cmd[1:]], **more)
+            return done
+        fake = types.SimpleNamespace(Popen=popen, run=run, PIPE=subprocess.PIPE)
+        with mock.patch.object(W, "subprocess", fake), mock.patch.object(W.sys, "base_prefix", "/usr-baska"), \
+                mock.patch.dict(os.environ, XDG_STATE_HOME=str(self.home / "durum")):
+            return wiz._install_pip_extra("web", "web", lambda *_: None), seen
+
+    def test_an_added_feature_comes_from_the_hash_lock_and_is_recorded(self):
+        record = self.home / "durum/yaver-linux/installed-extras"
+        record.parent.mkdir(parents=True)
+        record.write_text("voice\n")
+        (ok, said), seen = self.pip_extra("Web sayfası okuma (trafilatura: ImportError)")
+        self.assertFalse(ok)
+        self.assertIn("çalışmıyor", said)
+        self.assertEqual(record.read_text(), "voice\n")
+        (ok, said), seen = self.pip_extra()
+        self.assertTrue(ok, said)
+        for flag in ("--require-hashes", "--no-deps", ":all:"):
+            self.assertIn(flag, seen["cmd"])
+        self.assertNotIn("-e", seen["cmd"])
+        self.assertRegex(seen["lines"], r"trafilatura==[^\n]+\n(?:.*\n)*?\s+--hash=sha256:[0-9a-f]{64}")
+        self.assertFalse(Path(seen["cmd"][-1]).exists())
+        self.assertEqual(record.read_text(), "voice,web\n")
 
 
 if __name__ == "__main__":

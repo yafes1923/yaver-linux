@@ -38,13 +38,17 @@ Item {
         for (var i = 0; i < parts.length; i++) out = out.concat(parts[i].missing)
         return out
     }
+    readonly property var notWorking: {  // there, but failed the last check
+        var items = step === 3 && wiz && !wiz.verifyBusy && wiz.verificationItems ? wiz.verificationItems : []
+        return items.filter(function(i) { return i.status === "fail" }).map(function(i) { return i.title })
+    }
     readonly property bool testing: current && app.accountTestState === "testing"
 
     // The one button: what it says, whether it can be pressed, what it does.
     readonly property var main: {
         if (!wiz || !app) return { text: "Devam", on: false, act: "" }
         if (step === 0) return wiz.setupPartsReady ? { text: "Devam", on: true, act: "next" }
-            : { text: wiz.installBusy ? "Kuruluyor…  %" + wiz.installProgress : partsFailed ? "Yeniden dene" : "Kur", on: !wiz.installBusy, act: "install" }
+            : { text: wiz.installBusy ? "Kuruluyor…  %" + wiz.installProgress : partsFailed ? "Yeniden dene" : partsByHand ? "Yeniden denetle" : "Kur", on: !wiz.installBusy, act: partsByHand ? "recheck" : "install" }
         if (step === 1) {
             if (aiOk) return { text: "Devam", on: true, act: "next" }
             if (aiChoice === "openai_api") return { text: waiting === "api" || (current && app.busy) ? "Deneniyor…" : "Bağlantıyı dene",
@@ -59,6 +63,11 @@ Item {
             : { text: waiting !== "" ? "Deneniyor…" : "Kaydet ve dene", on: waiting === "" && !!keys && !keys.busy && (searchKey.text.trim().length >= 8 || searchKeySaved), act: "search" }
         return { text: wiz.verifyBusy ? "Son denetim yapılıyor…" : "Yaver'i aç", on: !wiz.verifyBusy, act: "finish" }
     }
+    readonly property bool partsByHand: {  // nothing left that a press could install
+        var parts = wiz && wiz.setupParts ? wiz.setupParts : []
+        for (var i = 0; i < parts.length; i++) if (parts[i].state !== "done" && parts[i].state !== "manual") return false
+        return parts.length > 0
+    }
     readonly property bool partsFailed: {
         var parts = wiz && wiz.setupParts ? wiz.setupParts : []
         for (var i = 0; i < parts.length; i++) if (parts[i].state === "failed") return true
@@ -70,6 +79,7 @@ Item {
         var act = main.act
         if (act === "next") { step = step + 1; if (step === 3) wiz.runVerification() }
         else if (act === "install") wiz.installSetupParts()
+        else if (act === "recheck") wiz.refresh()
         else if (act === "sign") {
             if (cli.usable) app.connectProviderAccount(aiChoice)
             else { waiting = "cli"; wiz.installProvider(aiChoice) }
@@ -214,14 +224,15 @@ Item {
                     Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
                     color: theme.text; font.pixelSize: 22; font.weight: Font.DemiBold
                     text: setup.step === 0 ? "Yaver'i kuralım" : setup.step === 1 ? "Yapay zekâyı bağla" : setup.step === 2 ? "İnternet aramasını aç"
-                        : setup.lacking.length > 0 ? "Yaver açılabilir, ama eksik var" : "Yaver hazır"
+                        : setup.lacking.length + setup.notWorking.length > 0 ? "Yaver açılabilir, ama eksik var" : setup.wiz && setup.wiz.verifyBusy ? "Son denetim" : "Yaver hazır"
                 }
                 Note {
                     font.pixelSize: 15
                     text: setup.step === 0 ? "Gereken her şey tek seferde kurulur. Parolanı yalnız sistemin kendi penceresi sorar."
                         : setup.step === 1 ? "Birini seç. Sonradan Ayarlar'dan değiştirebilirsin."
                         : setup.step === 2 ? "Güncel bilgi için bir arama anahtarı gerekir. Tavily'nin ücretsiz planı yeter."
-                        : setup.lacking.length > 0 ? "Kurulamayanlar: " + setup.lacking.join(", ") + "." : "Kurulum ve bağlantılar denendi."
+                        : setup.lacking.length + setup.notWorking.length > 0 ? (setup.lacking.length > 0 ? "Kurulamayanlar: " + setup.lacking.join(", ") + ". " : "") + (setup.notWorking.length > 0 ? "Çalışmayanlar: " + setup.notWorking.join(", ") + "." : "")
+                        : "Kurulum ve bağlantılar denendi."
                 }
             }
 
@@ -242,20 +253,22 @@ Item {
                 Note { objectName: "firstSetupInstallError"; Layout.topMargin: 10; color: theme.warning; text: setup.wiz && !setup.wiz.installBusy && setup.partsFailed ? (setup.wiz.lastError || "Kurulamadı: " + setup.lacking.join(", ")) : "" }
                 ColumnLayout {
                     objectName: "firstSetupManual"
-                    visible: !!setup.wiz && !setup.wiz.installBusy && !!setup.wiz.setupCommand
+                    visible: !!setup.wiz && !setup.wiz.installBusy && !!setup.wiz.setupHelp
                     Layout.fillWidth: true; Layout.topMargin: 14; spacing: 8
-                    Note { text: "Bunları Yaver buradan kuramıyor. Bir terminalde şunu çalıştır, sonra yeniden denetle:" }
+                    Note { objectName: "firstSetupHelp"; text: setup.wiz && setup.wiz.setupHelp ? setup.wiz.setupHelp : "" }
                     TextEdit {
                         objectName: "firstSetupCommand"
                         Layout.fillWidth: true
+                        visible: text.length > 0
                         readOnly: true; selectByMouse: true; wrapMode: TextEdit.WrapAnywhere; textFormat: TextEdit.PlainText
                         text: setup.wiz && setup.wiz.setupCommand ? setup.wiz.setupCommand : ""
                         color: theme.text; selectionColor: theme.accent; font.pixelSize: 13; font.family: "monospace"
                     }
                     Flow {
                         Layout.fillWidth: true; spacing: 8
-                        ActionButton { text: "Komutu kopyala"; glyph: "copy"; onClicked: setup.wiz.copyCommand(setup.wiz.setupCommand) }
+                        ActionButton { text: "Komutu kopyala"; glyph: "copy"; visible: !!setup.wiz && !!setup.wiz.setupCommand; onClicked: setup.wiz.copyCommand(setup.wiz.setupCommand) }
                         ActionButton { objectName: "firstSetupRecheck"; text: "Yeniden denetle"; glyph: "refresh"; onClicked: setup.wiz.refresh() }
+                        ActionButton { objectName: "firstSetupRetry"; text: "Kurmayı yeniden dene"; visible: setup.partsFailed && setup.main.act === "next"; onClicked: setup.wiz.installSetupParts() }
                     }
                 }
             }
