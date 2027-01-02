@@ -4,6 +4,7 @@ import configparser
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -36,6 +37,10 @@ class KopruTests(unittest.TestCase):
         self.d = Path(d.name)
         (self.d / "agy.py").write_text(AGY)
         self.pid = self.d / "pid"
+        self.iplik, eski = [], threading.excepthook  # iplikte kalan hata da testi düşürür
+        threading.excepthook = lambda a: self.iplik.append(a.exc_value)
+        self.addCleanup(setattr, threading, "excepthook", eski)
+        self.addCleanup(lambda: self.assertEqual(self.iplik, []))
 
     def kopru(self, izin=lambda: (True, "")):
         k = ModelLineBridge(model=DESKTOP_ENGINE_MODEL, runtime_dir=self.d, find_agy=lambda: self.d / "agy.py", can_start_agy=izin,
@@ -74,6 +79,32 @@ class KopruTests(unittest.TestCase):
             self.assertIsNone(k._workdir)
             if self.pid.exists() and (p := self.pid.read_text()):
                 self.assertTrue(bekle(lambda: not yasiyor(int(p))))
+
+    def test_closing_from_two_threads_at_once(self):
+        """Biri soket dosyasını silerken öbürü de kapatır; eskiden AttributeError verirdi."""
+        k = self.kopru()
+
+        class Yol:
+            def exists(self):
+                k.close()
+                return True
+
+            def unlink(self, missing_ok=False):
+                k.close()
+        k._sock_path = Yol()
+        k.close()
+        self.assertIsNone(k._sock_path)
+
+    def test_closing_while_agy_is_being_prepared_is_not_an_error(self):
+        hata = []
+        k = self.kopru()
+        k._on_model_error = hata.append
+        kur = k._build_launch
+        k._build_launch = lambda b, cwd: (k.close(), kur(b, cwd))[1]
+        k.start()
+        k._threads[0].join(10)
+        self.assertFalse(k._threads[0].is_alive())
+        self.assertEqual((hata, k.last_error, k._workdir, k.active_agy), ([], "", None, False))
 
     def test_a_second_agy_is_still_refused_at_the_last_moment(self):
         yanit = [(True, ""), (False, "sohbet agy'si açık")]

@@ -723,23 +723,24 @@ class ModelLineBridge:
                 self.close()
                 return
 
-        self._workdir = tempfile.TemporaryDirectory(prefix="yaver-motor-agy-")
+        self._workdir = workdir = tempfile.TemporaryDirectory(prefix="yaver-motor-agy-")
         env = self._env_builder(binary)
-        prog, args = self._build_launch(binary, self._workdir.name)
+        prog, args = self._build_launch(binary, workdir.name)
         try:
             proc = subprocess.Popen(
                 [prog, *args],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                cwd=self._workdir.name,
+                cwd=workdir.name,
                 env=env,
             )
         except OSError as exc:
-            msg = f"Antigravity model süreci başlatılamadı: {exc}"
-            self._last_error = msg
-            if self._on_model_error is not None:
-                self._on_model_error(msg)
+            if not self._stop_event.is_set():  # kapatılırken silinen çalışma klasörü hata değildir
+                msg = f"Antigravity model süreci başlatılamadı: {exc}"
+                self._last_error = msg
+                if self._on_model_error is not None:
+                    self._on_model_error(msg)
             self.close()
             return
 
@@ -831,19 +832,19 @@ class ModelLineBridge:
         self.close()
 
     def close(self) -> None:
+        """Köprü ipliği ile ev sahibi aynı anda kapatabilir: her parçayı yalnız biri alır."""
         self._stop_event.set()
-        for s in (self._server_sock, self._client_sock):
+        with self._lock:
+            socks, self._server_sock, self._client_sock = (self._server_sock, self._client_sock), None, None
+            proc, self._agy_proc, self._active_agy = self._agy_proc, None, False
+            sock_path, self._sock_path = self._sock_path, None
+            workdir, self._workdir = self._workdir, None
+        for s in socks:
             if s is not None:
                 try:
                     s.close()
                 except OSError:
                     pass
-        self._server_sock = None
-        self._client_sock = None
-        with self._lock:
-            proc = self._agy_proc
-            self._agy_proc = None
-            self._active_agy = False
         if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
@@ -854,19 +855,16 @@ class ModelLineBridge:
                     proc.wait(timeout=1.0)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
-        if self._sock_path is not None:
+        if sock_path is not None:
             try:
-                if self._sock_path.exists():
-                    self._sock_path.unlink()
+                sock_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            self._sock_path = None
-        if self._workdir is not None:
+        if workdir is not None:
             try:
-                self._workdir.cleanup()
+                workdir.cleanup()
             except OSError:
                 pass
-            self._workdir = None
 
 
 # --- Ana Masaüstü Motoru Sınıfı ---
