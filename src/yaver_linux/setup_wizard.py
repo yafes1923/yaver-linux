@@ -61,6 +61,16 @@ _STEP_COUNT = len(STEP_TITLES)
 _STATE_VERSION = 4
 # Sürüm 2 (6 adım: Sistem, Bileşenler, Yapay Zekâ, Ses, Muhafız, Doğrulama) → sürüm 3 (8 adım) karşılığı.
 _V2_STEP_MAP = (1, 1, 2, 4, 6, 7)
+# What the first setup shows as one line each: (name, catalogue rows, system parts).
+SETUP_PARTS = (
+    ("Temel program", ("core_runtime", "chat", "desktop_entry", "guardian", "guardian_feeds"), ("admin", "signature", "keys", "sandbox", "download", "notify", "apps")),
+    ("Ekran ve masaüstü denetimi", ("computer_use", "ocr"), ("portal", "screen", "clipboard", "access", "desktop")),
+    ("Ses", ("voice", "piper_model", "whisper_model"), ("media", "audio")),
+    ("Belge ve web okuma", ("documents", "web"), ("pdf",)),
+)
+# Without these Yaver cannot keep a key or run safely; anything else may fail without locking the user out.
+SETUP_CORE = frozenset({"core_runtime", "chat", "admin", "keys", "sandbox"})
+SETUP_MINIMAL = frozenset({"core_runtime", "admin", "keys", "sandbox", "portal", "screen"})
 # Sürüm 3 → sürüm 4: "Arama" adımı 5. sıraya girdi, sonrakiler birer kaydı.
 _SEARCH_STEP = 4
 _MAX_HISTORY = 30
@@ -221,6 +231,7 @@ def _default_state() -> dict[str, Any]:
         "components": {},
         "activeTransaction": None,
         "installHistory": [],
+        "reopened": False,
         "lastError": "",
         "lastNotice": "",
         "lastVerification": None,
@@ -277,6 +288,8 @@ class WizardStateStore:
             state["completedSteps"] = sorted(x for x in done if 0 <= x < _STEP_COUNT)
         if isinstance(raw.get("components"), dict):
             state["components"] = dict(raw["components"])
+        # Opened again from Settings, or left there by an older version after it had been finished once.
+        state["reopened"] = bool(raw.get("reopened", _STEP_COUNT - 1 in state["completedSteps"]))
         prof = str(raw.get("installProfile") or "normal")
         state["installProfile"] = prof if prof in ("normal", "minimal") else "normal"
         if isinstance(raw.get("activeTransaction"), dict):
@@ -1348,6 +1361,7 @@ class SetupWizardBridge(QObject):
         self._verify_busy = False
         self._resumed = False
         self._paused_this_session = False
+        self._setup_tried = False
         self._checks: list[dict[str, Any]] = []
         self._hardware: dict[str, Any] = {}
         self._verification: dict[str, Any] = self._state.get("lastVerification") or {}
@@ -1456,6 +1470,60 @@ class SetupWizardBridge(QObject):
     @Property(bool, notify=changed)
     def needed(self) -> bool:
         return (not self._paused_this_session) and (not bool(self._prefs.values.get("setupCompleted")))
+
+    @Property(bool, notify=changed)
+    def firstSetup(self) -> bool:
+        """The very first setup has only what Yaver cannot work without and no way around it; the full wizard is for later."""
+        return self.needed and not self._state.get("reopened")
+
+    def _setup_missing(self) -> list[tuple[str, str, str, bool]]:
+        """(group, id, label, can be installed here) for everything the first setup still lacks."""
+        rows, gone = {row["id"]: row for row in self._checks}, system_packages.missing()
+        out = []
+        for group, ids, needs in SETUP_PARTS:
+            for cid in ids:
+                row = rows.get(cid)
+                if row and not row["ok"] and (self.installProfile == "normal" or cid in SETUP_MINIMAL):
+                    out.append((group, cid, row["label"], bool(row["installable"] and not row["requiresPolkit"])))
+            out += [(group, need, system_packages.NEEDS[need][0], system_packages.can_install(need)) for need in needs
+                    if need in gone and (self.installProfile == "normal" or need in SETUP_MINIMAL)]
+        return out
+
+    @Property("QVariantList", notify=changed)
+    def setupParts(self) -> list[dict[str, Any]]:
+        missing, system = self._setup_missing(), self._install_component == "system_base"
+        out = []
+        for group, ids, needs in SETUP_PARTS:
+            mine = [m for m in missing if m[0] == group]
+            working = self._install_busy and any(m[1] == self._install_component or (system and m[1] in needs) for m in mine)
+            out.append({"name": group, "state": "done" if not mine else "working" if working else "waiting" if self._install_busy
+                        else "manual" if not any(m[3] for m in mine) else "failed" if self._setup_tried else "missing", "missing": [m[2] for m in mine]})
+        return out
+
+    @Property(str, notify=changed)
+    def setupCommand(self) -> str:
+        """For what cannot be installed from here, such as on a Debian without pkexec: one line for a terminal."""
+        return system_packages.command_for([m[1] for m in self._setup_missing() if not m[3] and m[1] in system_packages.NEEDS])
+
+    @Property(bool, notify=changed)
+    def setupPartsReady(self) -> bool:
+        """Installed, or tried and only parts are left that Yaver runs without; those are named on the last page."""
+        if self._install_busy:
+            return False
+        left = [m for m in self._setup_missing() if m[3]]
+        return not left or (self._setup_tried and not any(m[1] in SETUP_CORE for m in left))
+
+    @Slot()
+    def installSetupParts(self) -> None:
+        if self._install_busy:
+            return
+        self._setup_tried = True
+        if self.installProfile == "normal":
+            self.installRecommendedMissing()
+            return
+        needs = [m[1] for m in self._setup_missing() if m[3] and m[1] in system_packages.NEEDS]
+        if needs:
+            self._start_install_thread([{"id": "system_base", "label": "Sistem parçaları", "actionType": "system_base", "needs": needs}])
 
     @Property(bool, notify=changed)
     def resumed(self) -> bool:
@@ -1683,6 +1751,7 @@ class SetupWizardBridge(QObject):
         completed.add(self.currentStep)
         self._state["completedSteps"] = sorted(completed)
         self._state["status"] = "completed"
+        self._state["reopened"] = False
         self._state["lastError"] = ""
         self._safe_save_state()
         self._prefs.set(setupCompleted=True)
@@ -1694,6 +1763,7 @@ class SetupWizardBridge(QObject):
     def reopen(self) -> None:
         self._paused_this_session = False
         self._state["status"] = "in_progress"
+        self._state["reopened"] = True
         self._safe_save_state()
         self._prefs.set(setupCompleted=False)
         self.refresh()

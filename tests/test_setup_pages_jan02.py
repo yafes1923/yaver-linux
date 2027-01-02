@@ -17,7 +17,7 @@ CODE = PALETTE[:PALETTE.index("def press(")].replace("fresh_profile=False", "fre
 import json
 from PySide6.QtCore import QMetaObject, Q_ARG
 from PySide6.QtQuick import QQuickItem
-if not wizard.needed: wizard.reopen()
+wizard.reopen()  # the full wizard is the one opened from Settings
 spin(1)
 wiz = next(o for o in window.findChildren(QObject) if o.metaObject().indexOfMethod("goToStep(QVariant)") >= 0)
 def texts(item):
@@ -75,7 +75,7 @@ class SystemPackageTests(unittest.TestCase):
         def run(argv, **_):
             calls.append(argv)
             return mock.Mock(stdout=iter(["Setting up\n"]), wait=lambda: 0)
-        with mock.patch.object(sp, "manager", return_value="apt"), mock.patch.object(sp, "can_install", return_value=True), \
+        with mock.patch.object(sp, "manager", return_value="apt"), mock.patch.object(sp, "can_install", return_value=True), mock.patch.object(sp, "_as_root", side_effect=lambda c, _t: [sp.PKEXEC, *c]), \
                 mock.patch.object(sp, "present", side_effect=lambda need: need in there):
             ok, said = sp.install_all(["clipboard", "pdf"], lambda *_: None, run=run)
             self.assertFalse(ok)

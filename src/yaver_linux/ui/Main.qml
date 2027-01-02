@@ -57,7 +57,7 @@ ApplicationWindow {
     function togglePalette() {
         var palette = paletteLoader.item
         if (palette && palette.opened) { palette.close(); return }
-        if (_popupHasFocus() || updateNotice.blocking) return
+        if (_popupHasFocus() || updateNotice.blocking || firstSetupLoader.active) return
         paletteLoader.active = true
         paletteLoader.item.pages = pageKeys.map(function(key, i) {
             return { key: key, title: sections[i], words: key === "health" ? "Bilgisayarım" : "" }  // its name in the side bar
@@ -425,6 +425,7 @@ ApplicationWindow {
 
     Rectangle {
         id: sidebar; objectName: "navigationPanel"
+        enabled: !firstSetupLoader.active
         visible: backend.navigationOpen && !window.yaverFullscreen
         width: (backend.navigationOpen && !window.yaverFullscreen) ? (window.width < 950 ? 180 : Math.max(210,Math.min(244, window.width * .17))) : 0
         clip: true
@@ -542,6 +543,7 @@ ApplicationWindow {
 
     ColumnLayout {
         id: workspace
+        enabled: !firstSetupLoader.active
         anchors.left: sidebar.right; anchors.right: parent.right; anchors.top: customTitleBar.bottom; anchors.bottom: parent.bottom
         anchors.leftMargin: window.yaverFullscreen ? 0 : (window.width < 950 ? 16 : 26)
         anchors.rightMargin: window.yaverFullscreen ? 0 : (window.width < 950 ? 16 : 26)
@@ -831,10 +833,19 @@ ApplicationWindow {
         cardTop: 64
         onDetailsRequested: appUpdateDialog.open()
     }
+    // The very first start; below the title bar, so that the window can still be moved and closed.
+    Loader {
+        id: firstSetupLoader
+        anchors.left: parent.left; anchors.right: parent.right; anchors.bottom: parent.bottom
+        anchors.top: customTitleBar.bottom
+        z: 490
+        active: typeof setupWizard !== "undefined" && setupWizard.firstSetup === true
+        sourceComponent: FirstSetup { wiz: setupWizard; app: backend }
+    }
     // Built when it is needed and given back when it closes: most starts never show it.
     Loader {
         id: setupWizardLoader
-        readonly property bool needed: typeof setupWizard !== "undefined" && setupWizard.needed
+        readonly property bool needed: typeof setupWizard !== "undefined" && setupWizard.needed && !setupWizard.firstSetup
         active: false
         function show() { active = true; if (!item.opened) item.open() }
         sourceComponent: SetupWizard {

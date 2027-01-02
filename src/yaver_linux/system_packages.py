@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -17,6 +18,8 @@ from typing import Callable
 PKEXEC = "/usr/bin/pkexec"
 # need: (what the user reads, {package manager: packages})
 NEEDS: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
+    # Debian ships the program that opens the password window apart from polkit; without it nothing else here can be installed.
+    "admin": ("Parola penceresi", {"pacman": ("polkit",), "apt": ("pkexec",), "dnf": ("polkit",)}),
     "keys": ("Güvenli anahtar deposu aracı", {"pacman": ("libsecret",), "apt": ("libsecret-tools",), "dnf": ("libsecret",)}),
     "sandbox": ("Yalıtım araçları", {m: ("bubblewrap", "xdg-dbus-proxy") for m in ("pacman", "apt", "dnf")}),
     "portal": ("KDE ekran ve girdi izni", {m: ("xdg-desktop-portal-kde",) for m in ("pacman", "apt", "dnf")}),
@@ -38,7 +41,7 @@ NEEDS: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
     "clamav": ("ClamAV imza motoru", {"pacman": ("clamav",), "apt": ("clamav", "clamav-freshclam"), "dnf": ("clamav", "clamav-freshclam")}),
 }
 # What a normal installation cannot do without; the rest is asked for where it is used.
-REQUIRED = ("signature", "keys", "sandbox", "portal", "screen", "download", "notify", "media", "audio", "clipboard", "access", "desktop", "pdf", "apps")
+REQUIRED = ("admin", "signature", "keys", "sandbox", "portal", "screen", "download", "notify", "media", "audio", "clipboard", "access", "desktop", "pdf", "apps")
 _PROGRAMS = {"signature": ("openssl",), "notify": ("notify-send",), "media": ("ffmpeg", "ffprobe"), "audio": ("pactl",),
              "clipboard": ("wl-copy", "wl-paste"), "desktop": ("gdbus", "gio"), "pdf": ("pdftotext",)}
 _FAMILIES = (("pacman", {"arch", "cachyos", "manjaro", "endeavouros"}), ("apt", {"debian", "ubuntu"}), ("dnf", {"fedora", "rhel"}))
@@ -70,6 +73,8 @@ def present(need: str) -> bool:
     if need == "apps":
         return any(any(Path("/usr").glob(f"{lib}/python3*/*-packages/gi")) for lib in ("lib", "lib64")) and (
             manager() == "pacman" or Path("/usr/share/dbus-1/system-services/org.freedesktop.PackageKit.service").is_file())
+    if need == "admin":
+        return os.access(PKEXEC, os.X_OK)
     if need == "access":
         return any(any(Path(root).glob(name)) for root in ("/usr/lib", "/usr/lib64", "/usr/libexec")
                    for name in ("at-spi*bus-launcher", "at-spi2-core/at-spi-bus-launcher"))
@@ -102,9 +107,27 @@ def shown_command(need: str, name: str | None = None) -> str:
     return f"{_SHOWN[name]} {' '.join(names)}" if names else ""
 
 
-def can_install(need: str) -> bool:
+def _as_root(command: list[str], terminal: bool) -> list[str]:
+    """The system's own password window; where that is not installed yet, the terminal asks. Empty: no way."""
+    if os.access(PKEXEC, os.X_OK):
+        return [PKEXEC, *command]
+    if terminal and (sudo := shutil.which("sudo")):
+        return [sudo, "--", *command]
+    if terminal and (su := shutil.which("su")):
+        return [su, "-", "root", "-c", shlex.join(command)]
+    return []
+
+
+def can_install(need: str, terminal: bool = False) -> bool:
     name = manager()
-    return bool(packages(need, name)) and os.access(PKEXEC, os.X_OK) and os.access(_COMMANDS[name][0], os.X_OK)
+    return bool(packages(need, name)) and bool(_as_root([], terminal)) and os.access(_COMMANDS[name][0], os.X_OK)
+
+
+def command_for(needs: list[str]) -> str:
+    """One line for a terminal that installs all of these; empty where the package names are not known."""
+    name = manager()
+    names = list(dict.fromkeys(p for need in needs for p in packages(need, name)))
+    return f"{_SHOWN[name]} {' '.join(names)}" if names else ""
 
 
 def missing() -> list[str]:
@@ -117,19 +140,22 @@ def install(need: str, progress: Callable[[float, str], None], *, run=subprocess
     return install_all([need], progress, run=run)
 
 
-def install_all(needs: list[str], progress: Callable[[float, str], None], *, run=subprocess.Popen) -> tuple[bool, str]:
+def install_all(needs: list[str], progress: Callable[[float, str], None], *, run=subprocess.Popen, terminal: bool = False) -> tuple[bool, str]:
     """Asks for the password once, in the system's window, and installs. Once it began it is left to finish: a package manager
     stopped halfway leaves the system broken."""
     name = manager()
     label = NEEDS[needs[0]][0] if len(needs) == 1 else f"{len(needs)} sistem parçası"
-    if not all(can_install(need) for need in needs):
+    if name and not _as_root([], terminal):
+        return False, f"{label}: parola penceresi (pkexec) kurulu değil. Terminalde çalıştırın: {command_for(list(dict.fromkeys(['admin', *needs])))}"
+    if not all(can_install(need, terminal) for need in needs):
         return False, f"{label}: bu dağıtımın paket yöneticisi tanınmadı; paketi dağıtımınızın yazılım merkezinden kurun."
     wanted = list(dict.fromkeys(p for need in needs for p in packages(need, name)))
-    progress(0.1, f"{label}: sistem penceresinde parolanız bekleniyor…")
+    asks = not os.access(PKEXEC, os.X_OK)
+    progress(0.1, f"{label}: {'terminalde' if asks else 'sistem penceresinde'} parolanız bekleniyor…")
     try:
-        proc = run([PKEXEC, *_COMMANDS[name], *wanted], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = run(_as_root([*_COMMANDS[name], *wanted], terminal), stdin=None if asks else subprocess.DEVNULL, stdout=subprocess.PIPE,
                    stderr=subprocess.STDOUT, text=True, errors="replace", env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", **{
-                       k: os.environ[k] for k in ("DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_SESSION_ID") if k in os.environ}})
+                       k: os.environ[k] for k in ("TERM", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "XDG_SESSION_ID") if k in os.environ}})
     except OSError as exc:
         return False, f"{label} kurulamadı: {exc}"
     last, seen = "", 0
@@ -157,7 +183,7 @@ def main(args: list[str]) -> int:
             if need in left or present(need):
                 print("eksik" if need in left else "var", " ".join(packages(need)) or "-", NEEDS[need][0], sep="\t")
     elif args == ["kur"]:
-        ok, said = install_all(left, lambda _part, text: print("    " + text, flush=True)) if left else (True, "Eksik sistem paketi yok.")
+        ok, said = install_all(left, lambda _part, text: print("    " + text, flush=True), terminal=sys.stdin.isatty()) if left else (True, "Eksik sistem paketi yok.")
         print("  " + said)
         return 0 if ok else 1
     elif args == ["eksik"]:

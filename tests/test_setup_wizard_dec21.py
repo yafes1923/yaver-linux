@@ -236,6 +236,7 @@ from yaver_linux.controller import Controller
 from yaver_linux.setup_wizard import SetupWizardBridge
 ctrl = Controller(tmp, auto_connect=False)
 wiz = SetupWizardBridge(ctrl.preferences, fresh_profile=True, isolated_profile=True, parent=ctrl)
+wiz.reopen()  # the full wizard, as Settings opens it
 engine = QQmlApplicationEngine()
 engine.rootContext().setContextProperty("backend", ctrl)
 engine.rootContext().setContextProperty("setupWizard", wiz)
