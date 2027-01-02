@@ -9683,10 +9683,17 @@ class Controller(QObject):
         if (text and self._deferred_typed_command and not self._busy and not self._from_voice
                 and not control and not cancel_request(text) and self._append_to_waiting_question(text)):
             return True
-        if cancel_request(text) and hasattr(self, '_desktop_engine') and (self._desktop_engine.busy or self._desktop_engine.running):
-            self._desktop_engine.stop()
-            self._append_local_assistant_reply('Masaüstü görevi durduruldu.', user_text=text)
-            return True
+        if cancel_request(text) and hasattr(self, '_desktop_engine'):
+            # A warm engine that does nothing is not what the user wants to stop; a question it asked is given up.
+            engine, asked = self._desktop_engine, self._desktop_engine.get_pending_question() is not None
+            if engine.busy:
+                engine.stop()
+                self._append_local_assistant_reply('Masaüstü görevi durduruldu.', user_text=text)
+                return True
+            engine.clear_pending_question()
+            if asked and not (self._busy or self._network.busy):
+                self._append_local_assistant_reply('Masaüstü görevi iptal edildi.', user_text=text)
+                return True
         if cancel_request(text) and (self._busy or self._network.busy) and not (self._vision_capture or self._vision_sending or self._pending_vision or self._watch_background):
             self._cancel_active_turn(keep_voice_session=self._voice.continuous, reason='text_cancel');return True
         dropped = self._cancel_quota_wait(text)
@@ -11340,7 +11347,8 @@ class Controller(QObject):
     @Slot()
     def cancelCurrentResponse(self):
         """Stop only the active response/task without terminating an open continuous voice session."""
-        self._cancel_active_turn(keep_voice_session=True, reason='ui_stop_response')
+        if self._cancel_active_turn(keep_voice_session=True, reason='ui_stop_response') == 'non_cancellable_package':
+            self._provider_error('Paket işlemi yürütülürken güvenli biçimde yarıda kesilemiyor.')
 
     def _on_cancel_confirmation_timeout(self):
         if self._closed or not self._cancel_pending_confirmation:
@@ -11405,7 +11413,10 @@ class Controller(QObject):
             if not keep_voice_session:
                 self._voice.stop(reason=reason, initiator='controller_cancel')
             return 'confirmed'
-        if self._packages.busy and reason in ('voice_stop', 'text_cancel', 'ui_stop_response'):
+        if hasattr(self, '_desktop_engine') and (self._desktop_engine.busy or self._desktop_engine.running):
+            self._desktop_engine.stop()
+        # Only a package operation that has reached the system cannot be cut off; its planning can.
+        if self._packages.busy and reason in ('voice_stop', 'text_cancel', 'ui_stop_response') and not self._packages.cancel():
             self._record('sohbet', f'Paket işlemi yürütülürken iptal reddedildi (neden={reason}).')
             if not keep_voice_session:
                 self._voice.stop(reason=reason, initiator='controller_cancel')
@@ -11437,8 +11448,6 @@ class Controller(QObject):
                 self._messages[self._assistant_index]['text'] = 'Ekran karesi isteği iptal edildi.'
                 self._completed('interrupted')
         if self._actions.busy:self._actions.cancel()
-        if hasattr(self, '_desktop_engine') and (self._desktop_engine.busy or self._desktop_engine.running):
-            self._desktop_engine.stop()
         if hasattr(self, "_runtime") and self._runtime is not None and self._runtime.active:
             self._runtime.cancel_turn()
         if hasattr(self._agent, 'multi_agent') and self._agent.multi_agent is not None:
@@ -13382,15 +13391,13 @@ class Controller(QObject):
                 self._record('ses', 'Düşük güvenilirlikli kısa durdurma algısı yoksayıldı.')
                 self._voice.reply('', False, voice_turn=True)
                 return
-            if self._packages.busy:
-                self._voice.reply('Paket işlemi şu anda yürütüldüğü için güvenli biçimde yarıda kesilemiyor; tamamlanması bekleniyor.', True, voice_turn=True)
-                return
-            if self._busy or self._agent.busy or self._native_visual_pending or self._network.busy or self._actions.busy:
+            engine_busy = hasattr(self, '_desktop_engine') and self._desktop_engine.busy
+            if self._busy or self._agent.busy or self._native_visual_pending or self._network.busy or self._actions.busy or self._packages.busy or engine_busy:
                 state = self._cancel_active_turn(keep_voice_session=True, reason='voice_stop')
                 if state == 'pending_confirmation':
                     self._voice.reply('Durdurma isteği gönderildi; işlemin durması bekleniyor.', True, voice_turn=True)
                 elif state == 'non_cancellable_package':
-                    self._voice.reply('Paket işlemi yürütülürken güvenli biçimde yarıda kesilemiyor.', True, voice_turn=True)
+                    self._voice.reply('Paket işlemi şu anda yürütüldüğü için güvenli biçimde yarıda kesilemiyor; tamamlanması bekleniyor.', True, voice_turn=True)
                 else:
                     self._voice.reply('Durduruldu.', True, voice_turn=True)
                 return

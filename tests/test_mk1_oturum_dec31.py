@@ -26,6 +26,8 @@ biz, onun = socket.socketpair()
 v = Vekil(sys.argv[2], "m", biz, lambda: True, lambda: "", lambda *a, **k: None)
 m = Model(onun)
 yolla = lambda **k: print(json.dumps(k), flush=True)
+import os, time
+time.sleep(float(os.environ.get("MK1_GEC_HAZIR", "0")))
 m.hazir()
 yolla(hazir=True)
 for l in sys.stdin:
@@ -159,7 +161,7 @@ class OturumTests(unittest.TestCase):
             e._schedule_idle_close()
             self.bekle(lambda: not e.running)
             self.bekle(lambda: not yasiyor(self.iz("acildi")[0]["pid"]))
-            self.assertTrue(any("bellek" in m for m in self.olay))
+            self.bekle(lambda: any("bellek" in m for m in self.olay))  # kapanıştan hemen sonra yazılır
             self.baski = False
             self.assertTrue(self.gorev(e, "iki").ok)
             self.assertEqual(len(self.iz("acildi")), 2)
@@ -208,6 +210,57 @@ class OturumTests(unittest.TestCase):
             self.assertEqual(len(self.iz("acildi")), 1)
             self.assertTrue(self.gorev(e, "ilk").ok)
             self.assertEqual(len(self.iz("acildi")), 1)
+
+    def _isinirken(self, gec):
+        """Ön hazırlığı arkada başlatır; motor `gec` saniye sonra hazır olur."""
+        yama = mock.patch.dict(os.environ, {"MK1_GEC_HAZIR": str(gec)})
+        yama.start(); self.addCleanup(yama.stop)
+        e = self.motor()
+        for ad in ("permission_enabled", "binary_ready"):
+            p = mock.patch.object(e, ad, return_value=True)
+            p.start(); self.addCleanup(p.stop)
+        t = threading.Thread(target=e.prewarm); t.start(); self.addCleanup(t.join)
+        self.bekle(lambda: e.running)
+        return e
+
+    def test_stop_while_the_engine_warms_up_ends_at_once(self):
+        e, son = self._isinirken(3), []
+        t = threading.Thread(target=lambda: son.append(self.gorev(e, "bekleyen iş"))); t.start()
+        self.bekle(lambda: e.busy)
+        bas = time.monotonic()
+        e.stop(); t.join(10)
+        self.assertLess(time.monotonic() - bas, 1.5)
+        self.assertEqual(son[0].status, "durduruldu")
+        self.assertEqual(self.iz("soru"), [])
+        self.assertTrue(self.gorev(e, "sonraki").ok)  # motor ısınmayı sürdürdü, yeni görev çalışır
+        self.assertEqual(len(self.iz("acildi")), 1)
+
+    def test_a_task_sent_during_warm_up_waits_and_runs(self):
+        e = self._isinirken(1)
+        self.assertTrue(self.gorev(e, "erken").ok)
+        self.assertEqual([x["metin"] for x in self.iz("soru")], ["erken"])
+
+    def test_a_warm_up_that_takes_too_long_does_not_cancel_the_waiting_task(self):
+        with mock.patch.object(D, "DESKTOP_ENGINE_READY_TIMEOUT_S", 0.6):
+            e = self._isinirken(2)
+            r = self.gorev(e, "iş")
+        self.assertFalse(r.stopped)
+        self.assertNotIn("durduruldu", r.reply_tr)
+
+    def test_a_dead_model_process_is_replaced_before_the_next_task(self):
+        e = self.motor()
+        self.assertTrue(self.gorev(e, "ilk").ok)
+        self.bekle(lambda: e._session_clean)
+        os.kill(self.iz("acildi")[0]["pid"], 9)
+        self.bekle(lambda: not e.active_agy)
+        self.assertTrue(self.gorev(e, "ikinci").ok)
+        self.assertEqual(len(self.iz("acildi")), 2)
+
+    def test_a_stopped_task_leaves_no_question_behind(self):
+        e = self.motor()
+        e._last_question = {"initial_request": "sil", "question": "Hangisi?", "asked_at": time.monotonic()}
+        e.stop()
+        self.assertIsNone(e.get_pending_question())
 
     def test_release_if_idle_protects_busy_engine(self):
         e = self.motor()

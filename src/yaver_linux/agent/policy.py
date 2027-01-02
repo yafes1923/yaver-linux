@@ -159,7 +159,7 @@ _SOCIAL_NEVER_BYPASS_RE = re.compile(
     r"(?i)\b(?:delete\s+account|hesab[ıi]\s+sil|change\s+password|[sş]ifre\s+de[gğ]i[sş]tir)\b"
 )
 _ACTION_FRIEND_RE = re.compile(r"(?i)\b(?:add\s+(?:as\s+)?friend|send\s+friend|arkada[sş]\s+(?:olarak\s+)?ekle|arkada[sş]l[ıi]k\s+iste[gğ]i)\b")
-_ACTION_MESSAGE_RE = re.compile(r"(?i)\b(?:send\s+message|mesaj\s+g[öo]nder|send\s+email|e-?posta\s+g[öo]nder)\b")
+_ACTION_MESSAGE_RE = re.compile(r"(?i)\b(?:send\s+message|mesaj\s+(?:g[öo]nder|at)|send\s+email|e-?posta\s+g[öo]nder)\b")
 _ACTION_PUBLISH_RE = re.compile(
     r"(?i)\b(?:publish|yay[ıi]mla|yay[ıi]nla|payla[sş]\w*|post\s+(?:comment|thread|topic)|"
     r"konu\s*a[çc]|konuyu\s*a[çc]|konu\s*olu[sş]tur|yorum\s+g[öo]nder|kaydet|save|tweet)\b"

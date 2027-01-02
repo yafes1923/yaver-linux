@@ -331,6 +331,13 @@ EDITOR_PAGE_RE = re.compile(
 PUBLISH_TEXT_RE = re.compile(
     r"(?i)\b(?:(?:konu|cevab|yan[ıi]t|yorum|ileti|mesaj|g[öo]nderi)\w*\s+)?(?:g[öo]nder|yay[ıi][mn]la|payla[şs]|publish)(?!\w)|"
     r"\b(?:post|submit|create)\s+(?:a\s+)?(?:new\s+)?(?:thread|reply|topic|comment|discussion|issue)\b")
+# On a page these whole button names hand in what was written. Some only open the box for it; the screen does not tell which,
+# and a reply that goes out unasked cannot be taken back. As with "Gönder", a requested private message needs no question.
+_HAND_IN = (r"(?:cevap|yan[ıi]t|yorum|mesaj|ileti)\s+(?:yaz|yap|ekle|at|b[ıi]rak)|(?:add|post|leave|write)\s+(?:a\s+)?(?:comment|reply)")
+_HAND_IN_PHRASE_RE = re.compile(r"(?i)(?<!\w)(?:" + _HAND_IN + r")(?!\w)")
+_HAND_IN_BUTTON_RE = re.compile(
+    r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:" + _HAND_IN + r"|cevapla|yan[ıi]tla|yorumla|tweetle|reply|comment|post|share|submit|tweet)"
+    r"(?:\s+(?:d[üu][gğ]mesi(?:ne)?|butonu(?:na)?|button))?\s*[.…]*\s*")
 # In an app without a web page "Paylaş" opens a menu; only a button that is wholly a send button hands something out.
 _SEND_BUTTON_RE = re.compile(
     r"(?i)\s*(?:(?:hemen|[şs]imdi)\s+)?(?:g[öo]nder|yay[ıi][mn]la|publish|send(?:\s+(?:now|message|e-?mail|reply|all))?)\s*[.…]*\s*")
@@ -391,7 +398,8 @@ def text_at_point(items: list[dict[str, Any]], x: float, y: float, *, editor: bo
         if button and len(line.split()) > 6:
             return ""
         step = (max(xs) - min(xs)) / len(line)
-        for rule in (PUBLISH_TEXT_RE, _EDITOR_SUBMIT_RE, _PRESS_PHRASE_RE) if editor else (PUBLISH_TEXT_RE, _PRESS_PHRASE_RE):
+        web = () if button else (_HAND_IN_PHRASE_RE,)
+        for rule in (PUBLISH_TEXT_RE, _EDITOR_SUBMIT_RE, _PRESS_PHRASE_RE, *web) if editor else (PUBLISH_TEXT_RE, _PRESS_PHRASE_RE, *web):
             for m in rule.finditer(line):
                 if min(xs) + m.start() * step - 14 <= x <= min(xs) + m.end() * step + 14:
                     return line.strip() if rule is _PRESS_PHRASE_RE and _CLEARS_FIELD_RE.fullmatch(line) else m.group(0)
@@ -404,7 +412,7 @@ def _seen_boundary(seen: dict[str, Any], now: str) -> Boundary | None:
     """The host read the real control; the model's own description of the click does not decide this."""
     label = visible_text(seen.get("label"))
     if seen.get("editor") and (seen.get("unreadable") or _EDITOR_SUBMIT_RE.search(label)) or _SEND_BUTTON_RE.fullmatch(label) or (
-            not seen.get("local") and PUBLISH_TEXT_RE.search(label)):
+            not seen.get("local") and (PUBLISH_TEXT_RE.search(label) or _HAND_IN_BUTTON_RE.fullmatch(label))):
         from .policy import is_publication, user_explicitly_authorized_social_action
 
         step = {"purpose": label}
@@ -432,7 +440,7 @@ def _browser_boundary(cap: str, p: dict[str, Any], now: str) -> Boundary | None:
         return Boundary("sensitive_data", "Giriş, parola veya kimlik bilgisi içeren bir web alanı; onayın gerekiyor.")
     if _BROWSER_BUY_RE.search(control):
         return Boundary("purchase", "Satın alma veya sipariş adımı; onayın gerekiyor.")
-    if _BROWSER_SEND_RE.search(control):
+    if _BROWSER_SEND_RE.search(control) or any(_HAND_IN_BUTTON_RE.fullmatch(visible_text(p.get(k))) for k in ("label", "text")):
         return Boundary("publish", "Web sitesinde içerik gönderilecek veya yayımlanacak; onayın gerekiyor.")
     if _BROWSER_DELETE_RE.search(control):
         return Boundary("irreversible", "Web sitesinde silme adımı; geri alınamayabileceği için onayın gerekiyor.")

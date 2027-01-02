@@ -1103,6 +1103,22 @@ class DesktopEngine:
 
     # --- Kip ve yaşam döngüsü ---
 
+    def _wait_ready(self, timeout_s: float) -> bool:
+        """Motor hazır olana, kapanana, süre dolana ya da bekleyen görev durdurulana kadar bekler."""
+        end = time.monotonic() + float(timeout_s)
+        while not self._ready.wait(timeout=max(0.0, min(0.1, end - time.monotonic()))):
+            if time.monotonic() >= end or not self.running or (self._busy and self._stop_requested):
+                return self._ready.is_set()
+        return True
+
+    def _close_if_model_is_gone(self) -> None:
+        """Boşta beklerken model süreci ölmüşse motor da kapanır; görev yeni bir süreçte başlar."""
+        with self._lock:
+            proc, bridge = self._proc, self._bridge
+            gone = self._ready.is_set() and bridge is not None and getattr(bridge, "active_agy", True) is False
+        if gone and proc is not None:
+            self._close_unused(proc, "MK v1'in model süreci kapanmış; görev için yeniden açılıyor.")
+
     def set_mode(self, mode: str) -> None:
         normalized = "tam" if str(mode or "").strip().lower() in ("tam", "root") else "oneri"
         with self._lock:
@@ -1306,9 +1322,11 @@ class DesktopEngine:
             reader.start()
             stderr_reader.start()
 
-        if not self._ready.wait(timeout=ready_timeout_s):
+        if not self._wait_ready(ready_timeout_s):
+            if self._busy and self._stop_requested:
+                return  # kullanıcı beklerken durdurdu: motor arkada ısınmayı sürdürür, görev gönderilmez
             err = self.last_error or "MK v1 hazır yanıtı vermedi."
-            self.close(err)
+            self._close(err, proc=proc)  # bu sırada bekleyen görev "durduruldu" sayılmaz
             raise RuntimeError(err)
         if not self.running:
             err = self.last_error or "MK v1 başlatılırken kapandı."
@@ -1541,8 +1559,14 @@ class DesktopEngine:
                 renewal = self._renew_thread
             if renewal is not None:  # önceki görevin oturumu yenilenmeden ya da süreci kapanmadan yeni görev gitmez
                 renewal.join()
-            if not self.running and not self._stop_requested:
+            # Ön hazırlık sürüyorsa görev hazır olmayan motora gönderilmez: o sırada gelen "dur" görevi yanıtsız bırakırdı.
+            if self.running:
+                self._wait_ready(DESKTOP_ENGINE_READY_TIMEOUT_S)
+                self._close_if_model_is_gone()
+            if not self._stop_requested and not (self.running and self._ready.is_set()):
                 try:
+                    if self.running:  # süresi içinde hazır olmadı: yeniden açılır
+                        self._close(self.last_error or "MK v1 hazır yanıtı vermedi.", proc=self._proc)
                     self.start(mode=mode, socket_path=socket_path)
                 except RuntimeError as exc:
                     return EngineTaskResult(
@@ -1632,6 +1656,7 @@ class DesktopEngine:
         """Süren görevi hemen durdurur."""
         with self._lock:
             self._stop_requested = True
+            self._last_question = None  # durdurulan işin sorusu sonraki iletiyle birleşip onu yeniden başlatmasın
             running = self._proc is not None and self._proc.poll() is None
         if not running:
             return False
