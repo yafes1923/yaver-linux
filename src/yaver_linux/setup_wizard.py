@@ -1588,6 +1588,14 @@ class SetupWizardBridge(QObject):
         if not self._install_busy and need in system_packages.NEEDS and system_packages.can_install(need):
             self._start_install_thread([{"id": need, "label": system_packages.NEEDS[need][0], "actionType": "system_package"}])
 
+    @Property("QStringList", notify=changed)
+    def missingParts(self) -> list[str]:
+        """What a normal installation still lacks; the last page names it instead of calling the setup complete."""
+        if self.installProfile == "minimal":
+            return []
+        rows = [row["label"] for row in self._build_catalog() if row["tier"] == "required" and not row["ok"] and row["id"] not in system_packages.NEEDS]
+        return rows + [system_packages.NEEDS[need][0] for need in system_packages.missing()]
+
     @Property(bool, notify=changed)
     def installBusy(self) -> bool:
         return self._install_busy
@@ -1790,9 +1798,10 @@ class SetupWizardBridge(QObject):
             and item["installable"]
             and not item["requiresPolkit"]
         ]
-        # Yalıtım paketleri (bwrap, xdg-dbus-proxy) zorunlu: parola sistemin kendi penceresinde istenir.
-        targets += [{**item, "actionType": "system_package"} for item in catalog
-                    if item["id"] == "sandbox" and item.get("systemInstall")]
+        # Sistem paketleri tek seferde kurulur: parola sistemin kendi penceresinde bir kez istenir.
+        needs = [need for need in system_packages.missing() if system_packages.can_install(need)]
+        if needs:
+            targets.append({"id": "system_base", "label": "Sistem parçaları", "actionType": "system_base", "needs": needs})
         if not targets:
             self._state["lastNotice"] = "Eksik kullanıcı alanı önerilen bileşen yok."
             self._state["lastError"] = ""
@@ -1982,6 +1991,12 @@ class SetupWizardBridge(QObject):
         if action in ("provider_cli", "system_package"):
             ok, said = (cli_setup.install(comp_id, progress_cb, self._cancel_event.is_set) if action == "provider_cli"
                         else system_packages.install(comp_id, progress_cb))
+            if ok:
+                self._commit_transaction(comp_id, None, said)
+                return True, said
+            return False, self._abort_transaction(comp_id, None, said)
+        if action == "system_base":
+            ok, said = system_packages.install_all(list(item["needs"]), progress_cb)
             if ok:
                 self._commit_transaction(comp_id, None, said)
                 return True, said

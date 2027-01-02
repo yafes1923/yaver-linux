@@ -61,8 +61,8 @@ class SecretBus:
 
     @staticmethod
     def _program() -> str:
-        from ..session import _yaver_root
-        local = _yaver_root() / ".tools/bin/xdg-dbus-proxy"
+        from ..paths import project_root
+        local = project_root() / ".tools/bin/xdg-dbus-proxy"
         return shutil.which("xdg-dbus-proxy") or (str(local) if local.is_file() else "")
 
     def socket(self) -> Path | None:

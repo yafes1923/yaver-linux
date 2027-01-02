@@ -25,28 +25,28 @@ UiDialog {
 
     // Scoped dark navy / anthracite palette local to SetupWizard (shared palette untouched)
     readonly property QtObject wizPalette: QtObject {
-        readonly property color bgDeep: "#080F1E"
-        readonly property color bgMid: "#0E172B"
-        readonly property color headerBg: "#0A1224"
-        readonly property color sidebarBg: "#111C33"
-        readonly property color sidebarBorder: "#1E2E4E"
-        readonly property color cardBg: "#121E36"
-        readonly property color cardBgAlt: "#0D1629"
-        readonly property color cardSelectedBg: "#162B52"
-        readonly property color cardBorder: "#1F3154"
-        readonly property color cardBorderHover: "#2E4674"
-        readonly property color accentBlue: "#2563EB"
-        readonly property color accentBlueHover: "#3B82F6"
-        readonly property color accentBluePressed: "#1D4ED8"
-        readonly property color accentSoft: "#93C5FD"
-        readonly property color textPrimary: "#F8FAFC"
-        readonly property color textSecondary: "#CBD5E1"
-        readonly property color textMuted: "#94A3B8"
-        readonly property color textSubtle: "#64748B"
+        readonly property color bgDeep: "#0A0C0E"
+        readonly property color bgMid: "#101417"
+        readonly property color headerBg: "#0C0F11"
+        readonly property color sidebarBg: "#121619"
+        readonly property color sidebarBorder: "#22282C"
+        readonly property color cardBg: "#14191C"
+        readonly property color cardBgAlt: "#101417"
+        readonly property color cardSelectedBg: "#1A262A"
+        readonly property color cardBorder: "#262D32"
+        readonly property color cardBorderHover: "#3A444A"
+        readonly property color accentBlue: "#0E7C8E"
+        readonly property color accentBlueHover: "#14A0B6"
+        readonly property color accentBluePressed: "#0A6574"
+        readonly property color accentSoft: "#7FDCEB"
+        readonly property color textPrimary: "#F4F6F7"
+        readonly property color textSecondary: "#C6CDD1"
+        readonly property color textMuted: "#8F999F"
+        readonly property color textSubtle: "#6B757B"
         readonly property color success: "#34D399"
         readonly property color warning: "#F5B942"
         readonly property color danger: "#F87171"
-        readonly property color dangerBg: "#2C1620"
+        readonly property color dangerBg: "#2A1719"
         readonly property color dangerBorder: "#7F1D1D"
     }
 
@@ -66,10 +66,10 @@ UiDialog {
     property string infoModalMode: ""
     readonly property int contentMaxWidth: 1020
     readonly property var searchKeyProviders: [
+        { id: "tavily-search", label: "Tavily · app.tavily.com" },
         { id: "serper-search", label: "Google (Serper) · serper.dev" },
-        { id: "brave-search", label: "Brave Search · api.search.brave.com" },
         { id: "exa-search", label: "Exa · dashboard.exa.ai" },
-        { id: "tavily-search", label: "Tavily · app.tavily.com" }
+        { id: "brave-search", label: "Brave Search · api.search.brave.com" }
     ]
 
     readonly property var feedState: (appBackend && appBackend.automation && appBackend.automation.guardianFeedState) ? appBackend.automation.guardianFeedState : ({})
@@ -93,7 +93,7 @@ UiDialog {
     readonly property int savedSearchKeyCount: {
         var n = 0
         for (var i = 0; i < searchKeyProviders.length; i++) {
-            if (searchKeySaved(searchKeyProviders[i].id)) n++
+            if (searchKeySaved(searchKeyProviders[i].id.replace("-search", ""))) n++
         }
         return n
     }
@@ -182,9 +182,9 @@ UiDialog {
                 title: "İnternet araması",
                 detail: savedSearchKeyCount > 0
                     ? (savedSearchKeyCount + " arama anahtarı kayıtlı")
-                    : "Ücretsiz arama hazır (anahtar isteğe bağlı)",
-                tone: "success",
-                action: "Düzenle"
+                    : "Yalnız açık kaynaklar · genel arama için anahtar yok",
+                tone: savedSearchKeyCount > 0 ? "success" : "warning",
+                action: savedSearchKeyCount > 0 ? "Düzenle" : "Ekle"
             }
         }
         if (idx === 5) {
@@ -311,51 +311,6 @@ UiDialog {
             GradientStop { position: 0.0; color: wizPalette.bgMid }
             GradientStop { position: 1.0; color: wizPalette.bgDeep }
         }
-        Canvas {
-            id: wizWaveCanvas
-            anchors.fill: parent
-            onWidthChanged: requestPaint()
-            onHeightChanged: requestPaint()
-            onPaint: {
-                const ctx = getContext("2d")
-                ctx.reset()
-                const w = width
-                const h = height
-                if (w <= 0 || h <= 0) return
-
-                const glow = ctx.createRadialGradient(w * 0.88, h * 0.96, 12, w * 0.82, h * 0.92, Math.max(w, h) * 0.44)
-                glow.addColorStop(0.0, "rgba(37, 99, 235, 0.16)")
-                glow.addColorStop(0.55, "rgba(29, 78, 216, 0.06)")
-                glow.addColorStop(1.0, "rgba(8, 15, 30, 0.0)")
-                ctx.fillStyle = glow
-                ctx.fillRect(0, 0, w, h)
-
-                function drawWave(ctrl1X, ctrl1Y, ctrl2X, ctrl2Y, endY, fillAlpha, strokeAlpha, lineW) {
-                    ctx.beginPath()
-                    ctx.moveTo(w * 0.28, h)
-                    ctx.bezierCurveTo(w * ctrl1X, h * ctrl1Y, w * ctrl2X, h * ctrl2Y, w, h * endY)
-                    ctx.lineTo(w, h)
-                    ctx.closePath()
-                    const g = ctx.createLinearGradient(w * 0.35, h, w, h * endY)
-                    g.addColorStop(0.0, "rgba(29, 78, 216, " + (fillAlpha * 0.45) + ")")
-                    g.addColorStop(0.6, "rgba(37, 99, 235, " + fillAlpha + ")")
-                    g.addColorStop(1.0, "rgba(96, 165, 250, " + (fillAlpha * 1.15) + ")")
-                    ctx.fillStyle = g
-                    ctx.fill()
-
-                    ctx.beginPath()
-                    ctx.moveTo(w * 0.28, h)
-                    ctx.bezierCurveTo(w * ctrl1X, h * ctrl1Y, w * ctrl2X, h * ctrl2Y, w, h * endY)
-                    ctx.strokeStyle = "rgba(147, 197, 253, " + strokeAlpha + ")"
-                    ctx.lineWidth = lineW
-                    ctx.stroke()
-                }
-
-                drawWave(0.50, 0.92, 0.72, 0.68, 0.60, 0.10, 0.20, 1.5)
-                drawWave(0.56, 0.96, 0.76, 0.76, 0.72, 0.13, 0.24, 1.2)
-                drawWave(0.64, 0.99, 0.84, 0.84, 0.82, 0.16, 0.28, 1.0)
-            }
-        }
     }
 
     header: Rectangle {
@@ -474,14 +429,14 @@ UiDialog {
                             anchors.fill: parent
                             radius: 10
                             gradient: stepPill.active ? activeStepGrad : null
-                            color: stepPill.active ? wizPalette.accentBlue : (pillMouse.containsMouse ? "#172542" : "transparent")
+                            color: stepPill.active ? wizPalette.accentBlue : (pillMouse.containsMouse ? "#1A2024" : "transparent")
                             border.width: stepPill.activeFocus ? 1.5 : 0
                             border.color: wizPalette.accentSoft
                             Gradient {
                                 id: activeStepGrad
                                 orientation: Gradient.Horizontal
-                                GradientStop { position: 0.0; color: "#2563EB" }
-                                GradientStop { position: 1.0; color: "#1D4ED8" }
+                                GradientStop { position: 0.0; color: wizPalette.accentBlue }
+                                GradientStop { position: 1.0; color: wizPalette.accentBluePressed }
                             }
 
                             RowLayout {
@@ -493,12 +448,12 @@ UiDialog {
                                     Layout.preferredHeight: 24
                                     radius: 12
                                     color: stepPill.active
-                                        ? "#1D4ED8"
-                                        : (stepPill.reallyDone ? "#11333A" : (stepPill.hasWarning ? "#332814" : "#152340"))
+                                        ? wizPalette.accentBluePressed
+                                        : (stepPill.reallyDone ? "#11333A" : (stepPill.hasWarning ? "#332814" : "#1A2024"))
                                     border.width: 1.2
                                     border.color: stepPill.active
-                                        ? "#93C5FD"
-                                        : (stepPill.reallyDone ? wizPalette.success : (stepPill.hasWarning ? wizPalette.warning : (stepPill.visited ? wizPalette.accentBlue : "#2A3E66")))
+                                        ? wizPalette.accentSoft
+                                        : (stepPill.reallyDone ? wizPalette.success : (stepPill.hasWarning ? wizPalette.warning : (stepPill.visited ? wizPalette.accentBlue : "#333D43")))
 
                                     LineIcon {
                                         anchors.centerIn: parent
@@ -752,7 +707,7 @@ UiDialog {
                             currentIndex: wizard.step
 
                 // =============================================================
-                // STEP 0 — HOŞ GELDİNİZ (Modern KDE Plasma dark navy karşılama)
+                // STEP 0 — HOŞ GELDİNİZ (Modern KDE Plasma koyu karşılama)
                 // =============================================================
                 UiScrollView {
                     id: welcomeScroll
@@ -962,10 +917,10 @@ UiDialog {
                                     radius: 10
                                     gradient: Gradient {
                                         GradientStop { position: 0.0; color: startBtnMouse.containsMouse ? wizPalette.accentBlueHover : wizPalette.accentBlue }
-                                        GradientStop { position: 1.0; color: startBtnMouse.pressed ? wizPalette.accentBluePressed : "#1D4ED8" }
+                                        GradientStop { position: 1.0; color: startBtnMouse.pressed ? wizPalette.accentBluePressed : wizPalette.accentBluePressed }
                                     }
                                     border.width: startSetupBtn.activeFocus ? 1.5 : 1
-                                    border.color: startSetupBtn.activeFocus ? "#FFFFFF" : "#3B82F6"
+                                    border.color: startSetupBtn.activeFocus ? "#FFFFFF" : wizPalette.accentBlueHover
                                     activeFocusOnTab: !(wizard.wiz && wizard.wiz.installBusy)
                                     Accessible.role: Accessible.Button
                                     Accessible.name: "Kurulumu Başlat"
@@ -1031,7 +986,7 @@ UiDialog {
                                     implicitWidth: advBtnRow.implicitWidth + 24
                                     implicitHeight: 32
                                     radius: 8
-                                    color: advBtnMouse.containsMouse ? "#152340" : "transparent"
+                                    color: advBtnMouse.containsMouse ? "#1A2024" : "transparent"
                                     activeFocusOnTab: true
                                     Accessible.role: Accessible.Button
                                     Accessible.name: "Gelişmiş Ayarlar"
@@ -1065,7 +1020,7 @@ UiDialog {
                                     }
                                 }
 
-                                // Expandable Gelişmiş Ayarlar section (optional addressName + direct component inspection)
+                                // Expandable Gelişmiş Ayarlar section (direct component inspection)
                                 Rectangle {
                                     objectName: "wizardWelcomeAdvancedPanel"
                                     visible: wizard.welcomeAdvancedOpen
@@ -1099,35 +1054,9 @@ UiDialog {
                                         Text {
                                             Layout.fillWidth: true
                                             wrapMode: Text.WordWrap
-                                            color: wizPalette.textSecondary
-                                            font.pixelSize: 12
-                                            text: "Hitap tercihi (isteğe bağlı, boş bırakabilirsiniz): Yaver size nasıl hitap etsin?"
-                                        }
-                                        RowLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 8
-                                            SettingInput {
-                                                id: wizardWelcomeAddressInput
-                                                objectName: "wizardWelcomeAddressInput"
-                                                Layout.fillWidth: true
-                                                maximumLength: 60
-                                                text: wizard.appBackend ? wizard.appBackend.addressName : ""
-                                                placeholderText: "Örn. Enes (isteğe bağlı)"
-                                                onAccepted: if (wizard.appBackend) wizard.appBackend.setAddressName(text)
-                                            }
-                                            ActionButton {
-                                                compact: true
-                                                text: "Kaydet"
-                                                enabled: Boolean(wizard.appBackend)
-                                                onClicked: if (wizard.appBackend) wizard.appBackend.setAddressName(wizardWelcomeAddressInput.text)
-                                            }
-                                        }
-                                        Text {
-                                            Layout.fillWidth: true
-                                            wrapMode: Text.WordWrap
                                             color: wizPalette.textMuted
                                             font.pixelSize: 12
-                                            text: "Sistem paketleri (Polkit) hiçbir zaman otomatik kurulmaz; gerektiğinde KDE parolanız sorulur. 'Sonra devam et' ile kaldığınız adımdan devam edebilirsiniz."
+                                            text: "Eksik sistem paketleri 'Kurulumu Başlat' ile birlikte kurulur; parolanızı yalnız sistemin kendi penceresi sorar. 'Sonra devam et' ile kaldığınız adımdan devam edebilirsiniz."
                                         }
                                     }
                                 }
@@ -2162,6 +2091,7 @@ UiDialog {
                             }
                         }
                     }
+                    }
                 }
 
                 // =============================================================
@@ -2180,7 +2110,7 @@ UiDialog {
                             Text {
                                 Layout.fillWidth: true; wrapMode: Text.WordWrap
                                 color: theme.textSecondary; font.pixelSize: theme.fontSmall
-                                text: "Arama anahtarsız da çalışır. Daha geniş kapsam isterseniz aşağıdakilerden birini ekleyin; biri yeterlidir. Sorgularınız kullandığınız sağlayıcıya gider."
+                                text: "Genel web araması için bir arama anahtarı gerekir; ücretsiz kotalı biri yeterlidir. Anahtarsız yalnız haber, Vikipedi, GitHub, hava durumu ve döviz kaynakları çalışır. Sorgularınız seçtiğiniz sağlayıcıya gider."
                             }
                         }
                         Repeater {
@@ -2228,7 +2158,7 @@ UiDialog {
                                 id: searchKeyCol
                                 anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 11 }
                                 spacing: 8
-                                Text { text: "Arama anahtarı ekle (yalnız KWallet)"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
+                                Text { text: "Arama anahtarı"; color: theme.text; font.pixelSize: 13; font.weight: Font.DemiBold }
                                 RowLayout {
                                     Layout.fillWidth: true; spacing: 8
                                     UiCombo { label: "Arama sağlayıcısı"
@@ -2246,12 +2176,12 @@ UiDialog {
                                         Layout.fillWidth: true
                                         echoMode: TextInput.Password
                                         maximumLength: 512
-                                        placeholderText: "Arama API anahtarı (isteğe bağlı)"
+                                        placeholderText: "API anahtarını yapıştır"
                                     }
                                     ActionButton {
                                         objectName: "wizardSaveSearchKeyBtn"
                                         compact: true
-                                        text: "Kaydet"
+                                        text: "Anahtarı kaydet"
                                         enabled: Boolean(wizard.appBackend && wizard.appBackend.integrations && !wizard.appBackend.integrations.busy && wizardSearchKeyInput.text.trim().length >= 8)
                                         onClicked: {
                                             var svc = wizard.searchKeyProviders[wizard.selectedSearchKeyIdx].id
@@ -2269,9 +2199,27 @@ UiDialog {
                                 Text {
                                     Layout.fillWidth: true; wrapMode: Text.WordWrap
                                     color: theme.muted; font.pixelSize: 12
-                                    text: "Anahtarı kaydetmek arama yapmaz ve kota harcamaz. Denemek veya sıralamak için: Ayarlar → İnternet."
+                                    text: "Anahtar yalnız sistemin anahtar deposunda (KWallet) saklanır."
                                 }
-                            }
+                                RowLayout {
+                                    Layout.fillWidth: true; spacing: 10
+                                    readonly property string provider: wizard.searchKeyProviders[wizard.selectedSearchKeyIdx].id.replace("-search", "")
+                                    ActionButton {
+                                        objectName: "wizardTestSearchBtn"
+                                        text: "Bağlantıyı test et"
+                                        enabled: Boolean(wizard.appBackend && wizard.appBackend.network && !wizard.appBackend.network.busy && !wizard.appBackend.busy
+                                            && wizard.searchKeySaved(parent.provider))
+                                        onClicked: wizard.appBackend.network.checkProvider(parent.provider)
+                                    }
+                                    Text {
+                                        objectName: "wizardSearchTestStatus"
+                                        Layout.fillWidth: true; wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                        color: wizard.appBackend && wizard.appBackend.network && wizard.appBackend.network.errorCategory ? theme.danger : theme.textSecondary
+                                        font.pixelSize: 12
+                                        text: !wizard.searchKeySaved(parent.provider) ? "Önce anahtarı kaydet. Test bir arama isteği harcar."
+                                            : (wizard.appBackend.network.exaCheckStatus || "Test bir arama isteği harcar.")
+                                    }
+                                }
                         }
                         }
                     }
@@ -2867,6 +2815,34 @@ UiDialog {
                             }
                         }
 
+                        Rectangle {
+                            objectName: "wizardMissingParts"
+                            readonly property var parts: wizard.wiz && wizard.step === wizard.steps.length - 1 ? wizard.wiz.missingParts : []
+                            visible: parts.length > 0
+                            Layout.fillWidth: true
+                            implicitHeight: missingRow.implicitHeight + 24
+                            radius: theme.radius
+                            color: wizPalette.cardBg
+                            border.color: wizPalette.warning
+                            RowLayout {
+                                id: missingRow
+                                anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: 12 }
+                                spacing: 12
+                                Text {
+                                    Layout.fillWidth: true
+                                    wrapMode: Text.WordWrap; textFormat: Text.PlainText
+                                    color: wizPalette.textSecondary; font.pixelSize: theme.fontSmall
+                                    text: "Kurulum henüz tam değil. Eksik: " + parent.parent.parts.join(", ") + "."
+                                }
+                                ActionButton {
+                                    objectName: "wizardInstallMissing"
+                                    text: wizard.wiz && wizard.wiz.installBusy ? "Kuruluyor…" : "Eksikleri kur"
+                                    enabled: !!wizard.wiz && !wizard.wiz.installBusy
+                                    onClicked: wizard.wiz.installRecommendedMissing()
+                                }
+                            }
+                        }
+
                         // Optional personalization: Hitap tercihi (addressName)
                         Rectangle {
                             objectName: "wizardAddressNameCard"
@@ -3230,11 +3206,11 @@ UiDialog {
                 background: Rectangle {
                     radius: theme.radiusControl
                     gradient: Gradient {
-                        GradientStop { position: 0.0; color: !wizardNextBtn.enabled ? "#1E3A6E" : (wizardNextBtn.hovered ? wizPalette.accentBlueHover : wizPalette.accentBlue) }
-                        GradientStop { position: 1.0; color: !wizardNextBtn.enabled ? "#162B52" : (wizardNextBtn.down ? wizPalette.accentBluePressed : "#1D4ED8") }
+                        GradientStop { position: 0.0; color: !wizardNextBtn.enabled ? "#232B30" : (wizardNextBtn.hovered ? wizPalette.accentBlueHover : wizPalette.accentBlue) }
+                        GradientStop { position: 1.0; color: !wizardNextBtn.enabled ? "#1B2226" : (wizardNextBtn.down ? wizPalette.accentBluePressed : wizPalette.accentBluePressed) }
                     }
                     border.width: wizardNextBtn.activeFocus ? 1.5 : 1
-                    border.color: wizardNextBtn.activeFocus ? "#FFFFFF" : "#3B82F6"
+                    border.color: wizardNextBtn.activeFocus ? "#FFFFFF" : wizPalette.accentBlueHover
                 }
                 onClicked: {
                     if (wizard.step === wizard.steps.length - 1) {

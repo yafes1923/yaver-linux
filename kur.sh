@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Yaver Linux — eksiksiz tek komutla güvenli kurulum, güncelleme ve geri alma (sudo çalıştırmaz).
+# Yaver Linux — eksiksiz tek komutla güvenli kurulum, güncelleme ve geri alma (root olarak çalışmaz).
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Kullanım:
@@ -26,13 +26,14 @@
 #   --geri-al | --rollback  Son güncelleme yedeğine geri dön (kullanıcı verilerine dokunmaz)
 #   --no-desktop            KDE menü ve simge kaydını oluşturma
 #   --no-models             Ses modellerini, masaüstü kontrol motorunu ve Playwright Chromium'u indirme
+#   --no-system-packages    Eksik sistem paketlerini kurmayı önerme; yalnız yaz
 #   --check                 Yalnız sistem ve bileşen denetimi
 #
 # Varsayılan özellikler: voice, web, ocr, documents (PDF metni, saf Python), guardian. Chromium (browser) isteğe bağlıdır.
 # Kurulum kesilirse aynı komutu yeniden çalıştırın: adımlar idempotenttir, durum $XDG_STATE_HOME/yaver-linux/install-progress
 # dosyasında tutulur, kurulu bağımlılıklar ve modeller yeniden indirilmez, yarım kalan sanal ortam onarılır.
 # Ücretli API zorunlu değildir; mevcut kullanıcı verisi (hafıza, konuşmalar, ayarlar) hiçbir koşulda silinmez.
-# Sistem geneli ayrıcalıklı Polkit yardımcıları (/usr/lib/yaver-linux) isteğe bağlıdır; kur.sh sudo çalıştırmaz.
+# Sistem geneli ayrıcalıklı Polkit yardımcıları (/usr/lib/yaver-linux) isteğe bağlıdır. Eksik sistem paketleri listelenir, onayınla kurulur; parolayı yalnız sistem ister.
 # Eski Jarvis Linux kurulumuna ve verilerine dokunulmaz.
 set -Eeuo pipefail
 
@@ -48,7 +49,7 @@ EXTRAS_EXPLICIT=0
 COMPONENT_MODE=0
 WITH_POCKET=0; MUHAFIZ_SERVICE=1; SCHEDULER_SERVICE=1; DESKTOP=1; MODELS=1; CHECK_ONLY=0
 UPDATE_MODE=0; ROLLBACK_MODE=0
-PROFILE=""; SERVICES_EXPLICIT=0  # normal | minimal; güncellemede kurulumdaki seçim korunur
+PROFILE=""; SERVICES_EXPLICIT=0; SYSTEM_PACKAGES=1  # normal | minimal; güncellemede kurulumdaki seçim korunur
 
 component_to_extra() {
   case "$1" in
@@ -86,8 +87,9 @@ while [[ $# -gt 0 ]]; do
     --geri-al|--rollback) ROLLBACK_MODE=1; shift ;;
     --no-desktop) DESKTOP=0; shift ;;
     --no-models) MODELS=0; shift ;;
+    --no-system-packages|--sistem-paketi-yok) SYSTEM_PACKAGES=0; shift ;;
     --check) CHECK_ONLY=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
     *) echo "Bilinmeyen seçenek: $1 (--help)" >&2; exit 2 ;;
   esac
 done
@@ -267,31 +269,21 @@ have_pkg() { command -v pacman >/dev/null 2>&1 && pacman -Qq "$1" >/dev/null 2>&
 
 info "[Zorunlu] Çekirdek ve doğrulama temeli"
 ok "Python $("$PY" -c 'import platform; print(platform.python_version())') (venv modülü hazır)"
-command -v openssl >/dev/null 2>&1 && ok "OpenSSL (Ed25519 sürüm imza doğrulaması)" || { warn "openssl bulunamadı — imzalı sürüm doğrulaması çalışmaz"; SUGGEST_REC+=(openssl); }
 [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] && ok "Wayland oturumu" || warn "Wayland oturumu algılanmadı (KDE Plasma Wayland önerilir)"
 [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] && ok "KDE Plasma masaüstü" || warn "KDE Plasma algılanmadı (diğer masaüstü ortamları henüz doğrulanmadı)"
-command -v notify-send >/dev/null 2>&1 && ok "Masaüstü bildirim altyapısı (notify-send / libnotify)" || { warn "notify-send yok — sistem bildirimleri kısıtlı olur"; SUGGEST_REC+=("$([[ ${YAVER_OS_FAMILY:-} == debian ]] && echo libnotify-bin || echo libnotify)"); }
 yaver_path_has_local_bin && ok "$YAVER_LOCAL_BIN PATH içinde" || warn "$YAVER_LOCAL_BIN PATH içinde değil — uçbirimde 'yaver' için: export PATH=\"\$HOME/.local/bin:\$PATH\""
 
-info "[Önerilen] KDE Wayland, Computer Use, Ses, Uyandırma, Muhafız ve MCP/ACP"
-# Paketin adına değil getirdiği dosyaya bakılır; ad dağıtıma göre yazılır (src/yaver_linux/system_packages.py ile aynı adlar).
-indirici() { [[ -n "$(type -P "curl" "wget")" ]]; }  # yalnız varlığına bakılır, bu betik bir şey indirmez
-gst_var() { compgen -G "/usr/lib*/gstreamer-1.0/libgst$1*.so" >/dev/null || compgen -G "/usr/lib/*-linux-gnu/gstreamer-1.0/libgst$1*.so" >/dev/null; }
-ihtiyac() {  # neden, arch paketleri, debian paketleri, fedora paketleri, denetim...
-  local neden="$1" arch="$2" deb="$3" fed="$4" ad; shift 4
-  if "$@" >/dev/null 2>&1; then ok "$neden"; return; fi
-  case "${YAVER_OS_FAMILY:-other}" in debian) ad="$deb" ;; fedora) ad="$fed" ;; *) ad="$arch" ;; esac
-  warn "Eksik: $ad — $neden"; SUGGEST_REC+=($ad)
+info "[Zorunlu] Sistem parçaları (normal kurulumun bütün özellikleri için)"
+# Adlar ve denetimler tek yerde: src/yaver_linux/system_packages.py. Sihirbaz da aynı tabloyu kullanır.
+sistem() { PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT/src" "$PY" -m yaver_linux.system_packages "$@"; }
+sistem_denetle() {
+  local durum paketler ad
+  SUGGEST_REC=()
+  while IFS=$'\t' read -r durum paketler ad; do
+    if [[ "$durum" == var ]]; then ok "$ad"; else warn "Eksik: $ad ($paketler)"; SUGGEST_REC+=($paketler); fi
+  done < <(sistem durum)
 }
-ihtiyac "KDE Wayland ekran paylaşımı ve uzaktan denetim izni" xdg-desktop-portal-kde xdg-desktop-portal-kde xdg-desktop-portal-kde test -f /usr/share/xdg-desktop-portal/portals/kde.portal
-ihtiyac "Ekran görüntüsü aktarımı (GStreamer · PipeWire)" "gstreamer gst-plugins-base gst-plugin-pipewire" "gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-pipewire" "gstreamer1 gstreamer1-plugins-base pipewire-gstreamer" eval '[[ -x /usr/bin/gst-launch-1.0 ]] && gst_var pipewire && gst_var videoconvert'
-ihtiyac "Erişilebilirlik ağacı (Computer Use)" at-spi2-core at-spi2-core at-spi2-core eval 'compgen -G "/usr/lib*/at-spi*bus-launcher" || compgen -G "/usr/lib*/at-spi2-core/at-spi-bus-launcher" || compgen -G "/usr/libexec/at-spi*bus-launcher"'
-ihtiyac "Ses dönüştürme ve medya işleme" ffmpeg ffmpeg ffmpeg-free command -v ffmpeg
-ihtiyac "Güvenli kum havuzu yalıtımı" bubblewrap bubblewrap bubblewrap command -v bwrap
-ihtiyac "Kalıcı oturum için yalıtılmış anahtarlık erişimi" xdg-dbus-proxy xdg-dbus-proxy xdg-dbus-proxy eval 'command -v xdg-dbus-proxy || [[ -x "$ROOT/.tools/bin/xdg-dbus-proxy" ]]'
-ihtiyac "API anahtarlarını KWallet'ta saklama (secret-tool)" libsecret libsecret-tools libsecret command -v secret-tool
-ihtiyac "Sağlayıcı kurulumu için indirme aracı" 'curl' 'curl' 'curl' indirici
-command -v pactl >/dev/null 2>&1 && ok "PipeWire/PulseAudio ses denetimi (pactl)" || warn "pactl bulunamadı — ses akışı denetimi sınırlı olabilir"
+sistem_denetle
 [[ -x "$ROOT/tools/yaver-bilgisayar-denetimi" ]] && ok "Computer Use köprüsü (tools/yaver-bilgisayar-denetimi)" || warn "Computer Use sarmalayıcısı eksik"
 [[ -f "$ROOT/.tools/computer-use/current" ]] && ok "Computer Use ikilisi ($(cat "$ROOT/.tools/computer-use/current"))" || info "Computer Use ikilisi yok: normal kurulum kurar; minimalde sihirbazdan eklenir"
 ok "Yerleşik MCP çekirdek sunucusu (YaverCoreMcpServer) dahil"
@@ -304,8 +296,17 @@ command -v agy >/dev/null 2>&1 && ok "Antigravity ACP (agy) algılandı (Google 
 [[ -d "/usr/lib/yaver-linux" ]] && ok "Ayrıcalıklı Polkit yardımcıları kurulu (/usr/lib/yaver-linux)" || info "Ayrıcalıklı Polkit yardımcıları yok (isteğe bağlı; yalnız sistem güncelleme/yönetim görevleri için packaging/ üzerinden kurulur)"
 
 if [[ ${#SUGGEST_REC[@]} -gt 0 ]]; then
-  echo; echo "  Önerilen sistem paketleri (kendin çalıştır; Yaver sudo kullanmaz):"
+  echo; echo "  Eksik sistem paketleri:"
   echo "    $(yaver_pkg_hint "${SUGGEST_REC[*]}")"
+  # Yalnız uçbirim başındaki kullanıcıya sorulur; parola sistemin kendi penceresinde istenir. Uygulama içi güncelleme sormaz.
+  if [[ $CHECK_ONLY -eq 0 && $SYSTEM_PACKAGES -eq 1 && "$PROFILE" != minimal && $UPDATE_MODE -eq 0 && $COMPONENT_MODE -eq 0 \
+        && "${YAVER_ISOLATED_TEST:-0}" != "1" && -t 0 ]]; then
+    read -r -p "  Bu paketler şimdi kurulsun mu? [E/h] " YANIT || YANIT=h
+    case "${YANIT,,}" in
+      ""|e|evet|y|yes) sistem kur || warn "Sistem paketleri kurulamadı; kurulum sürüyor, eksikler sonda yeniden yazılır." ;;
+      *) info "Sistem paketleri atlandı; eksikler sonda yeniden yazılır." ;;
+    esac
+  fi
 fi
 if [[ ${#SUGGEST_OPT[@]} -gt 0 ]]; then
   echo "  İsteğe bağlı sistem paketleri:"
@@ -523,8 +524,23 @@ fi
 end_step
 yaver_progress_set durum tamamlandi
 
+# Son söz denetimden gelir: eksik varken "tamamlandı" denmez.
+EKSIK=""
+if [[ "$PROFILE" != minimal && $COMPONENT_MODE -eq 0 ]]; then
+  if [[ "${YAVER_ISOLATED_TEST:-0}" == "1" ]]; then EKSIK="${YAVER_TEST_MISSING:-}"
+  else
+    EKSIK="$(sistem eksik || echo "sistem parçaları denetlenemedi")"
+    OZELLIK="$(PYTHONPATH="$ROOT/src" "$VENV/bin/python" -m yaver_linux.install_check "$EXTRAS" || echo "Python özellikleri denetlenemedi")"
+    EKSIK="${EKSIK}${EKSIK:+${OZELLIK:+, }}${OZELLIK}"
+  fi
+fi
 echo
-echo "Kurulum tamamlandı!"
+if [[ -n "$EKSIK" ]]; then
+  echo "Kurulum bitti, ama şunlar eksik: $EKSIK"
+  echo "  Bu parçaların kullandığı özellikler çalışmaz. Tamamlamak için: \"$ROOT/kur.sh\" --normal"
+else
+  echo "Kurulum tamamlandı!"
+fi
 [[ $COMPONENT_MODE -eq 1 ]] || echo "  Tür:       $([[ "$PROFILE" == minimal ]] && echo "Minimal — eksikler ilk açılış sihirbazından veya './kur.sh --normal' ile eklenir" || echo "Normal")"
 echo "  Başlat:    YAVER_VENV=\"$VENV\" \"$ROOT/yaver\"   (veya KDE menüsünden 'Yaver Linux')"
 echo "  Bileşen:   \"$ROOT/kur.sh\" --bilesen ses|tarayici|ocr|web|muhafiz|belgeler"

@@ -73,8 +73,8 @@ COMPONENT_INFO = {
 # Fiyatlar 29 Aralık 2026'da web aramasından alındı; sihirbaz bunu tarihiyle gösterir.
 PRICE_DATE = "29 Aralık 2026"
 SEARCH_GUIDES = (
-    {"id": "free", "service": "", "label": "Ücretsiz arama", "quota": "Anahtar gerekmez", "cost": "Ücretsiz",
-     "purpose": "Haber akışları, Vikipedi, GitHub ve benzeri açık kaynaklarda arar. Anahtar eklemezseniz bu kullanılır.", "without": ""},
+    {"id": "free", "service": "", "label": "Açık kaynaklar", "quota": "Anahtar gerekmez", "cost": "Ücretsiz",
+     "purpose": "Haber akışları, Vikipedi, GitHub ve benzeri açık kaynaklarda arar. Genel web araması değildir; onun için aşağıdan bir anahtar gerekir.", "without": ""},
     {"id": "tavily", "service": "tavily-search", "label": "Tavily", "quota": "Ayda 1.000 ücretsiz kredi, kart istemez", "cost": "Sonrası 1.000 arama 8 dolar",
      "purpose": "Genel web araması; başlamak için en kolayı.", "without": "Sıradaki sağlayıcı ya da ücretsiz arama kullanılır."},
     {"id": "serper", "service": "serper-search", "label": "Google (Serper)", "quota": "Bir kez 2.500 ücretsiz sorgu", "cost": "Sonrası 1.000 arama en çok 1 dolar",

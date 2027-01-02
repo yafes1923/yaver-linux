@@ -39,17 +39,18 @@ class WizardInstallsSandboxTests(unittest.TestCase):
             w = setup_wizard.SetupWizardBridge(prefs, fresh_profile=False, models_dir=Path(tmp), project_root=Path(tmp),
                                                isolated_profile=True)
             asked = []
-            w._install_handlers = {"sandbox": lambda item, progress: (asked.append(item["actionType"]) or True, "kuruldu")}
+            w._install_handlers = {"system_base": lambda item, progress: (asked.append((item["actionType"], item["needs"])) or True, "kuruldu")}
             row = dict(id="sandbox", label="Yalıtım", tier="required", ok=False, installable=False,
                        requiresPolkit=True, actionType="", systemInstall=True)
-            with mock.patch.object(w, "_build_catalog", return_value=[row]):
+            with mock.patch.object(w, "_build_catalog", return_value=[row]), mock.patch.object(system_packages, "missing", return_value=["sandbox"]), \
+                    mock.patch.object(system_packages, "can_install", return_value=True):
                 w.chooseProfile("normal")
                 for _ in range(200):
                     app.processEvents()
                     if not w.installBusy and asked:
                         break
                     time.sleep(.01)
-        self.assertEqual(asked, ["system_package"])
+        self.assertEqual(asked, [("system_base", ["sandbox"])])
 
 
 if __name__ == "__main__":
