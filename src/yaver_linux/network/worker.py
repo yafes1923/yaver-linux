@@ -97,7 +97,8 @@ def main():
                 result = serve_feed_agenda(cache, data['research_plan'], data)
             elif data['op'] == 'search':
                 recent=data.get('recent',False);query=data['query'];kind=data.get('kind','web')
-                found=broker.search(query,kind,recent,data.get('provider','brave'),data.get('endpoint',''),
+                from .public_search import open_sources
+                found=open_sources(data) or broker.search(query,kind,recent,data.get('provider','brave'),data.get('endpoint',''),
                                     data.get('configured',False),data.get('force',False),
                                     serper_configured=bool(data.get('serper_configured',False)),
                                     exa_configured=bool(data.get('exa_configured')),exa_mode=data.get('exa_mode','lite'),

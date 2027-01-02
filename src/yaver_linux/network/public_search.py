@@ -785,3 +785,19 @@ class PublicWebSearch:
             "images": [],
             "provider": "Ücretsiz Resmî/RSS Arama",
         }
+
+
+def open_sources(data: dict[str, Any]) -> dict[str, Any] | None:
+    """A text search without any key or own server asks the open sources first; None leaves it to the search broker."""
+    from ..memory_store import credential
+    from ..sensitive_text import contains_secret, mask_personal
+    from .providers import VERIFIED_PUBLIC_PROVIDERS
+    query, kind = str(data.get("query") or ""), data.get("kind", "web")
+    if (kind not in ("web", "news") or data.get("force") or data.get("endpoint") not in (None, "", *VERIFIED_PUBLIC_PROVIDERS)
+            or any(data.get(k) for k in ("configured", "serper_configured", "exa_configured", "tavily_configured"))
+            or credential(query) or contains_secret(query) or mask_personal(query) != query or re.search(r"@|(?:^|\s)[~/]\S", query)):
+        return None
+    try:
+        return dict(PublicWebSearch().search(query, kind=kind, recent=bool(data.get("recent"))), warning="", cached=False)
+    except ValueError:
+        return None

@@ -81,14 +81,22 @@ onlar boş dönerse gidilir. 429 veren SearXNG sunucusu 15 dakika, öteki kaynak
 | Haber | Yaver'in yayıncı RSS akışları; konu dışı haber kaynak sayılmaz | Bing/Google haber akışı |
 
 - Kaynaklar paralel sorulur. İlk sonuçtan sonra ötekiler en çok 1,5 saniye, yanıtın kendisini taşıyan kaynak süresi dolana dek beklenir.
+- Modelin arama aracı da, doğrudan `/ara` yolu (`network/worker.py`) da bu sırayı kullanır. Seçili sağlayıcı, kişisel sunucu, e-posta ya da dosya yolu içeren sorgu `/ara` yolunda açık kaynaklara gönderilmez.
 - Aynı sayfa (izleme eki, `www.`, sondaki `/`) tek kaynaktır; `?id=1` ile `?id=2` ayrı kalır.
 - Vikipedi'nin son düzenleme tarihi yayın tarihi olarak gösterilmez.
-- **Yapamadığı:** bütün web'i taramak. Fiyat, mağaza, yer, yorum ve öneri sorularında sonuç dönmez ve bunu açıkça söyler.
+- **Yapamadığı:** bütün web'i taramak. Mağaza, yer, yorum ve öneri sorularında sonuç dönmez ve bunu açıkça söyler; fiyat sorusunda en çok haber bulur.
 - **Denenip alınmayanlar:** EMSC ve Debian madison (6–8 sn), Wikidata (Vikipedi girişi yetti), Hacker News (Türkçe sorulara katkısı yok).
 
+### Haber akışlarının koşulu (karar gerekli)
+Bing News RSS ve Google News RSS yanıtlarının telif notu, akışın yalnız RSS okuyucuda kişisel ve ticari olmayan kullanımına izin
+veriyor, başka kullanımı yasaklıyor. Yaver bunları önceden her soruda çağırıyordu; artık yalnız haber ve "yeni ne var" sorularında,
+başka resmî kaynak yoksa çağırıyor. Tam uyum için bu iki akış çıkarılmalı; o zaman anahtarsız güncel konu araması (ör. "GTA 6 çıktı mı")
+yalnız Yaver'in yayıncı akışlarında geçen konularla sınırlı kalır.
+
 ### Brave özetleri neden boştu
-`from_llm_context` sonuçlarının özeti bilerek siliniyordu: `snippet` alanı sohbetin kaynaklarıyla diske kaydedilir, Brave
-koşulları ise sonuçların yalnız geçici tutulmasına izin verir (§3(b)(i)). Ama bu yüzden model de metni görmüyordu. Artık metin
+`from_llm_context` sonuçlarının özetini `web_research.py` ilk sürümden beri boşaltıyordu. Nedeni kodda yazılı değil; SECURITY.md yalnız
+ham metnin sohbet gövdesine konmadığını söyler. Boş kalması gereken yer vardır: `snippet` sohbetin kaynaklarıyla diske kaydedilir,
+Brave koşulları ise sonuçların yalnız geçici tutulmasına izin verir (§3(b)(i)). Ama model de metni görmüyordu. Artık metin
 yalnız modele giden `text_snippet` alanındadır; `snippet` boş kalır, kaydedilmez. Düz Brave Web sonuçlarının özeti hâlâ
 `snippet` içinde kaydedilir; bu eski davranış ayrıca karar ister.
 

@@ -160,7 +160,7 @@ def search_stack_exchange(query: str, *, limit: int = 4, timeout: float = 6.0) -
             pass  # the questions are still useful without their answers
     name = {"stackoverflow": "Stack Overflow", "askubuntu": "Ask Ubuntu", "unix": "Unix & Linux Stack Exchange"}[site]
     return [dict(_hit(r.get("title") or "", r["link"],
-                 f"{r.get('answer_count') or 0} yanıt, {r.get('score') or 0} puan. Etiketler: {', '.join(r.get('tags') or [])}", name,
+                 best.get(r.get("question_id")) or f"{r.get('answer_count') or 0} yanıt, {r.get('score') or 0} puan. Etiketler: {', '.join(r.get('tags') or [])}", name,
                  published=datetime.fromtimestamp(int(r["creation_date"]), TURKEY_TZ).isoformat() if r.get("creation_date") else "",
                  official=False), text=best.get(r.get("question_id"), "")) for r in rows]
 

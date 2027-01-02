@@ -208,6 +208,22 @@ class WholeSearch(Keyless):
         self.assertEqual([(s["url"], s["snippet"]) for s in saved], [("https://www.debian.org/releases/", "")])
 
 
+class DirectSearch(Keyless):
+    """`/ara` goes through the network worker, not through the model's tool."""
+
+    def test_without_a_key_the_open_sources_answer(self):
+        self.serve(wikipedia=wiki(("Ankara", "Başkent.")))
+        found = P.open_sources({"query": "Ankara nedir", "endpoint": "https://search.lumy.live/search"})
+        self.assertEqual(found["hits"][0]["url"], "https://tr.wikipedia.org/wiki/Ankara")
+
+    def test_a_chosen_provider_and_private_text_are_left_alone(self):
+        net = self.serve(wikipedia=wiki(("Ankara", "Başkent.")))
+        for more in ({"configured": True}, {"endpoint": "https://arama.ornek.example/search"}, {"force": True}, {"kind": "images"},
+                     {"query": "ali@ornek.example kimdir"}, {"query": "/home/ali/rapor.txt nedir"}):
+            self.assertIsNone(P.open_sources({"query": "Ankara nedir", "endpoint": "", **more}), more)
+        self.assertEqual(net.asked, [])
+
+
 class DuplicatesAndAge(unittest.TestCase):
     def test_one_page_is_one_source(self):
         rows = rrf_merge([[{"url": "https://www.ornek.example/a/?utm_source=x", "title": "A"}, {"url": "https://ornek.example/a", "title": "A"}],
