@@ -48,4 +48,10 @@ Denemeler Debian 13 dizüstünde (KDE Wayland, 2 çekirdek, 2,7 GB bellek) ekran
 
 ## Testler
 
-TEST_SONUCU
+- Bütün modüller 2ed258f sürümünde koştu: 604 modülün 528'i geçti, 76'sı düştü.
+- Düşen 76 modül temiz `main` (b4fdbd6) üzerinde aynı koşullarda yeniden koştu. 67'si orada da aynı testlerle düşüyor.
+- Farklı görünen 9 modül güncel kodla yeniden koştu: 4'ü geçti, 5'inde yalnız temiz `main`'de de düşen testler kaldı. Yeni gerileme bulunmadı.
+- Düşmeye devam eden testlerin bir bölümü bu bilgisayardaki eksiklerden geliyor (ör. `piper` kurulu değil). Her birinin nedeni tek tek incelenmedi.
+- MK v1 motorunun dokuz test grubu (334 test) geçti. `test_kopru` ve `test_dbus` bu ortamda eski motorla da çalışmıyor.
+- 2ed258f sonrasındaki değişikliklerde yalnız ilgili modüller koştu, bütün liste yeniden koşmadı.
+- Canlı masaüstü, CachyOS, gerçek paket kurulumu ve gerçek güncelleme denenmedi.
