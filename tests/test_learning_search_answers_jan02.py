@@ -137,6 +137,13 @@ class AnswerShape(unittest.TestCase):
             json.loads(payload)
             self.assertEqual(parse_rich_blocks(f"```{lang}\n{payload}\n```")[0]["type"], lang.removeprefix("yaver-"))
 
+    def test_questions_about_what_is_new_are_searched(self):
+        from yaver_linux.intents import network_intent
+        for text in ("GTA 6 çıktı mı?", "son depremler", "Son büyük deprem nerede oldu?", "İstanbul'da deprem mi oldu", "sınav sonuçları açıklandı mı", "yeni sezon çıktı mı"):
+            self.assertEqual((network_intent(text) or ("",))[0], "search", text)
+        for text in ("deprem nedir", "yazıcıdan çıktı mı alacağım", "ekrana bir şey çıktı mı", "oyun klasörünü aç"):
+            self.assertNotEqual((network_intent(text) or ("",))[0], "search", text)
+
     def test_a_copied_weather_card_keeps_its_temperatures(self):
         from yaver_linux.controller import Controller
         card = {"location": "Ankara", "days": [{"day": "Bugün", "condition": "Kapalı", "tempMin": "0,6°", "tempMax": "9,6°"}]}

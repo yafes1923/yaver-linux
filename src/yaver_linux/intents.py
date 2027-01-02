@@ -249,6 +249,8 @@ def network_intent(text):
         r"|(?:iso|sürüm[üu]?|versiyon[uü]?)\s+(?:çıktı\s+mı|cikti\s+mı|yayımlandı\s+mı|yayimlandi\s+mı|yayınlandı\s+mı|yayinlandi\s+mı|ne\s+zaman)"
         r"|\biso(?:['’]?(?:su|sü))?\s+(?:çıktı|cikti|yayımlandı|yayimlandi|yayınlandı|yayinlandi)\s+mı"
         r"|\b20\d{2}\b.{0,30}\b(?:yayımlandı|yayimlandi|yayınlandı|yayinlandi|çıktı|cikti)\s+mı"
+        r"|\b(?:\w+\s+\d+(?:[.,]\d+)?|sonuç\w*|oyun\w*|film\w*|dizi\w*|sezon\w*|albüm\w*|fragman\w*)\s+(?:çıktı|çıkacak|yayınlandı|yayımlandı|açıklandı|duyuruldu)\s+m[ıi]\b"
+        r"|\bson\s+(?:büyük\s+)?deprem\w*|\bdeprem\s+(?:mi\s+)?oldu\b|\bnerede\s+deprem\b"
         r"|en yeni|canlı|fiyat|ne kadar|kaç para|kaç (?:tl|lira|dolar|euro|avro)|döviz|altın kuru|piyasa değeri"
         r"|internette|webde|web['’]de|araştır|araşt[ıi]r|hata.{0,60}çöz|çöz.{0,60}hata"
         r"|görsel.{0,40}(?:ara|göster)|resim.{0,40}(?:ara|göster)",
